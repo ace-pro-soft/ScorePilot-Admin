@@ -18,6 +18,8 @@ import SyncIcon from '@mui/icons-material/SyncOutlined'
 import AdminIcon from '@mui/icons-material/AdminPanelSettingsOutlined'
 import HistoryIcon from '@mui/icons-material/HistoryOutlined'
 import ForumIcon from '@mui/icons-material/ForumOutlined'
+import DevicesIcon from '@mui/icons-material/DevicesOutlined'
+import CampaignIcon from '@mui/icons-material/CampaignOutlined'
 import MenuIcon from '@mui/icons-material/Menu'
 import { useAuth } from '../auth'
 import { brand } from '../theme'
@@ -31,6 +33,8 @@ const sections: { title: string; items: NavItem[] }[] = [
     title: 'Customers',
     items: [
       { to: '/users', label: 'Users', icon: <PeopleIcon /> },
+      { to: '/devices', label: 'Devices', icon: <DevicesIcon /> },
+      { to: '/messages', label: 'Messages', icon: <CampaignIcon /> },
       { to: '/payments', label: 'Payments', icon: <ReceiptIcon /> },
       { to: '/transfers', label: 'Transfers', icon: <SwapIcon /> },
       { to: '/community', label: 'Community', icon: <ForumIcon /> },

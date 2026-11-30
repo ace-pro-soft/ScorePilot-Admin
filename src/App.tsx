@@ -5,6 +5,8 @@ import { Loading } from './components/common'
 import Login from './pages/Login'
 import Dashboard from './pages/Dashboard'
 import Users from './pages/Users'
+import Devices from './pages/Devices'
+import Messages from './pages/Messages'
 import UserDetail from './pages/UserDetail'
 import Payments from './pages/Payments'
 import Transfers from './pages/Transfers'
@@ -29,6 +31,8 @@ export default function App() {
         <Route path="/" element={<Dashboard />} />
         <Route path="/users" element={<Users />} />
         <Route path="/users/:id" element={<UserDetail />} />
+        <Route path="/devices" element={<Devices />} />
+        <Route path="/messages" element={<Messages />} />
         <Route path="/payments" element={<Payments />} />
         <Route path="/transfers" element={<Transfers />} />
         <Route path="/community" element={<Community />} />

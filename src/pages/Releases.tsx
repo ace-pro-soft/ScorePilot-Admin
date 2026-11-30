@@ -1,12 +1,14 @@
 import { useEffect, useState } from 'react'
 import {
   Autocomplete, Box, Button, Chip, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle,
-  FormControlLabel, LinearProgress, Paper, Radio, RadioGroup, Stack, Switch, Table, TableBody, TableCell,
-  TableContainer, TableHead, TableRow, TextField, Tooltip, Typography,
+  FormControlLabel, LinearProgress, MenuItem, Paper, Radio, RadioGroup, Stack, Switch, Tab, Table, TableBody, TableCell,
+  TableContainer, TableHead, TablePagination, TableRow, Tabs, TextField, Tooltip, Typography,
 } from '@mui/material'
 import { ApiError, api, get, patch, post, put, token } from '../api'
 import { useAuth } from '../auth'
-import { EmptyRow, ErrorBox, Loading, PageHeader, StatusChip, useAction, useLoad, when } from '../components/common'
+import { EmptyRow, ErrorBox, Loading, PageHeader, StatusChip, ago, useAction, useLoad, when } from '../components/common'
+import { ReachBox, TargetFields, emptyTarget, targetInvalid, useReach, type Target } from '../components/targeting'
+import { keepFor } from './Messages'
 
 type UserRef = { id: number; email: string }
 type AudienceKind = 'all' | 'users' | 'installed'
@@ -33,6 +35,10 @@ type Release = {
   installed_to?: string | null
   audience_users: UserRef[]
   object_key: string
+  notify_auto: boolean
+  notify_after_days: number
+  notify_from: 'installed' | 'first_seen'
+  notify_remind_days: number
 }
 
 type VersionCount = { version: string; devices: number }
@@ -101,6 +107,8 @@ export default function Releases() {
   const [uploadOpen, setUploadOpen] = useState(false)
   const [editing, setEditing] = useState<Release | null>(null)
   const [targeting, setTargeting] = useState<Release | null>(null)
+  const [notifying, setNotifying] = useState<Release | null>(null)
+  const [following, setFollowing] = useState<Release | null>(null)
   if (loading && !data) return error ? <ErrorBox error={error} onRetry={reload} /> : <Loading />
   const releases = data?.releases ?? []
   const platforms = [...new Set(releases.map((r) => r.platform))]
@@ -140,11 +148,11 @@ export default function Releases() {
               <TableCell>Offered to</TableCell>
               <TableCell align="right">Size</TableCell>
               <TableCell align="right"><Tooltip title="Devices that last reported this version"><span>On it now</span></Tooltip></TableCell>
-              {writable && <TableCell align="right">Actions</TableCell>}
+              <TableCell align="right">Actions</TableCell>
             </TableRow>
           </TableHead>
           <TableBody>
-            {releases.length === 0 && <EmptyRow cols={writable ? 7 : 6} text="No releases yet." />}
+            {releases.length === 0 && <EmptyRow cols={7} text="No releases yet." />}
             {releases.map((r) => (
               <TableRow key={r.id} hover>
                 <TableCell sx={{ whiteSpace: 'nowrap' }}>{platformName(r.platform)}</TableCell>
@@ -167,6 +175,9 @@ export default function Releases() {
                   <Stack direction="row" spacing={0.5}>
                     <StatusChip status={r.status} />
                     {r.required && <Chip size="small" color="warning" label="required" />}
+                    {r.notify_auto && (
+                      <Tooltip title={autoLabel(r)}><Chip size="small" color="info" variant="outlined" label="auto notify" /></Tooltip>
+                    )}
                   </Stack>
                 </TableCell>
                 <TableCell>{isInstaller(r.platform) ? '–' : <AudienceChip release={r} />}</TableCell>
@@ -175,9 +186,11 @@ export default function Releases() {
                   <Typography variant="caption" color="text.secondary">{r.downloads} {r.downloads === 1 ? 'download' : 'downloads'}{r.object_key ? ' · R2' : ''}</Typography>
                 </TableCell>
                 <TableCell align="right">{isInstaller(r.platform) ? '–' : onVersion(r)}</TableCell>
-                {writable && (
-                  <TableCell align="right" sx={{ width: 230, minWidth: 210, '& .MuiButton-root': { whiteSpace: 'nowrap' } }}>
-                    <Stack direction="row" useFlexGap flexWrap="wrap" justifyContent="flex-end" columnGap={0.5}>
+                <TableCell align="right" sx={{ width: 250, minWidth: 210, '& .MuiButton-root': { whiteSpace: 'nowrap' } }}>
+                  <Stack direction="row" useFlexGap flexWrap="wrap" justifyContent="flex-end" columnGap={0.5}>
+                    {r.status !== 'draft' && !isInstaller(r.platform) && <Button size="small" onClick={() => setFollowing(r)}>Progress</Button>}
+                    {writable && r.status === 'published' && !isInstaller(r.platform) && <Button size="small" onClick={() => setNotifying(r)}>Notify</Button>}
+                  {writable && <>
                     <Button size="small" onClick={() => setEditing(r)}>Edit</Button>
                     {r.status !== 'withdrawn' && !isInstaller(r.platform) && <Button size="small" onClick={() => setTargeting(r)}>Audience</Button>}
                     {r.status === 'published' && (
@@ -194,9 +207,9 @@ export default function Releases() {
                     {r.status !== 'published' && (
                       <Button size="small" color="error" disabled={busy} onClick={() => remove(r)}>Delete</Button>
                     )}
-                    </Stack>
-                  </TableCell>
-                )}
+                  </>}
+                  </Stack>
+                </TableCell>
               </TableRow>
             ))}
           </TableBody>
@@ -205,7 +218,214 @@ export default function Releases() {
       <UploadDialog open={uploadOpen} onClose={() => setUploadOpen(false)} onDone={reload} />
       <EditDialog release={editing} onClose={() => setEditing(null)} onDone={reload} />
       <AudienceDialog release={targeting} onClose={() => setTargeting(null)} onDone={reload} />
+      <NotifyDialog release={notifying} onClose={() => setNotifying(null)} onDone={reload} />
+      <ProgressDialog release={following} onClose={() => setFollowing(null)} />
     </>
+  )
+}
+
+function autoLabel(r: Release) {
+  const from = r.notify_from === 'first_seen' ? 'first seen' : 'installed'
+  const when = r.notify_after_days ? `${r.notify_after_days} ${r.notify_after_days === 1 ? 'day' : 'days'} after it was ${from}` : 'as soon as it is online'
+  const remind = r.notify_remind_days ? `, again every ${r.notify_remind_days} ${r.notify_remind_days === 1 ? 'day' : 'days'} until updated` : ', once'
+  return `Each outdated device in the audience is notified ${when}${remind}`
+}
+
+/** Tells devices about a published release: now (chosen devices) or automatically. */
+function NotifyDialog({ release, onClose, onDone }: { release: Release | null; onClose: () => void; onDone: () => void }) {
+  const { run, busy } = useAction()
+  const [tab, setTab] = useState(0)
+  const [loadedId, setLoadedId] = useState<number | null>(null)
+  const [target, setTarget] = useState<Target>(emptyTarget())
+  const [title, setTitle] = useState('')
+  const [body, setBody] = useState('')
+  const [hours, setHours] = useState(168)
+  const [auto, setAuto] = useState(false)
+  const [afterDays, setAfterDays] = useState(0)
+  const [from, setFrom] = useState<'installed' | 'first_seen'>('installed')
+  const [remindDays, setRemindDays] = useState(0)
+  if (release && loadedId !== release.id) {
+    setLoadedId(release.id)
+    setTab(0); setTarget(emptyTarget()); setTitle(''); setBody(''); setHours(168)
+    setAuto(release.notify_auto); setAfterDays(release.notify_after_days); setFrom(release.notify_from || 'installed')
+    setRemindDays(release.notify_remind_days)
+  }
+  const invalid = targetInvalid(target)
+  const { reach, error } = useReach(release && tab === 0 ? `/releases/${release.id}/notify/preview` : null, target, invalid)
+  const name = release ? `${platformName(release.platform)} ${release.version_name}` : ''
+  const send = () => run(() => post(`/releases/${release!.id}/notify`, { title, body, target, expires_hours: hours }),
+    `Update notification sent to ${reach?.devices ?? 0} devices`).then((ok) => { if (ok) { onDone(); onClose() } })
+  const saveAuto = () => run(() => put(`/releases/${release!.id}/notify/auto`, { auto, after_days: afterDays, from, remind_days: remindDays }),
+    auto ? 'Automatic notification on' : 'Automatic notification off').then((ok) => { if (ok) { onDone(); onClose() } })
+  const days = (v: string) => Math.max(0, Math.min(365, Math.floor(Number(v) || 0)))
+
+  return (
+    <Dialog open={release !== null} onClose={onClose} fullWidth maxWidth="sm" TransitionProps={{ onExited: () => setLoadedId(null) }}>
+      <DialogTitle>Tell devices about {name}</DialogTitle>
+      <DialogContent>
+        <Tabs value={tab} onChange={(_, v) => setTab(v)} sx={{ mb: 2 }}>
+          <Tab label="Send now" />
+          <Tab label="Automatic" />
+        </Tabs>
+        {tab === 0 && (
+          <Stack spacing={2}>
+            <Typography variant="body2" color="text.secondary">
+              Only devices in the release's audience that run an older version get it. The app then shows the update.
+            </Typography>
+            <TargetFields value={target} onChange={setTarget} />
+            <TextField label="Title" placeholder="Update available" value={title} onChange={(e) => setTitle(e.target.value)} inputProps={{ maxLength: 120 }} />
+            <TextField label="Message" placeholder={`XWillWin ${release?.version_name ?? ''} is ready to install. (+ what's new)`} value={body}
+              onChange={(e) => setBody(e.target.value)} multiline minRows={2} inputProps={{ maxLength: 1000 }} />
+            <TextField select size="small" label="Deliver until" value={hours} onChange={(e) => setHours(Number(e.target.value))} sx={{ maxWidth: 220 }}>
+              {keepFor.map((k) => <MenuItem key={k.hours} value={k.hours}>{k.label}</MenuItem>)}
+            </TextField>
+            <ReachBox reach={reach} error={error} invalid={invalid} what="Goes to" />
+          </Stack>
+        )}
+        {tab === 1 && (
+          <Stack spacing={2}>
+            <Typography variant="body2" color="text.secondary">
+              Each device in the audience that is still below {release?.version_name} gets an update notification when it is due,
+              the next time the app is open. Leave it on while the release is current.
+            </Typography>
+            <FormControlLabel control={<Switch checked={auto} onChange={(e) => setAuto(e.target.checked)} />} label="Notify automatically" />
+            <Stack direction={{ xs: 'column', sm: 'row' }} spacing={2} alignItems={{ sm: 'center' }}>
+              <TextField size="small" type="number" label="Wait (days)" value={afterDays} disabled={!auto} sx={{ width: 130 }}
+                inputProps={{ min: 0, max: 365 }} onChange={(e) => setAfterDays(days(e.target.value))} />
+              <TextField select size="small" label="after the device was" value={from} disabled={!auto} sx={{ minWidth: 200 }}
+                onChange={(e) => setFrom(e.target.value as 'installed' | 'first_seen')}>
+                <MenuItem value="installed">installed</MenuItem>
+                <MenuItem value="first_seen">first seen (first online)</MenuItem>
+              </TextField>
+            </Stack>
+            <TextField size="small" type="number" label="Remind every (days, 0 = once)" value={remindDays} disabled={!auto} sx={{ maxWidth: 240 }}
+              inputProps={{ min: 0, max: 365 }} onChange={(e) => setRemindDays(days(e.target.value))} />
+            {auto && (
+              <Typography variant="body2">
+                {autoLabel({ ...release!, notify_after_days: afterDays, notify_from: from, notify_remind_days: remindDays })}.
+              </Typography>
+            )}
+          </Stack>
+        )}
+      </DialogContent>
+      <DialogActions>
+        <Button onClick={onClose}>Cancel</Button>
+        {tab === 0
+          ? <Button variant="contained" disabled={busy || invalid || !reach?.devices} onClick={send}>Send{reach ? ` to ${reach.devices}` : ''}</Button>
+          : <Button variant="contained" disabled={busy} onClick={saveAuto}>Save</Button>}
+      </DialogActions>
+    </Dialog>
+  )
+}
+
+type Funnel = {
+  audience: number; outdated: number; offered: number; notified: number; shown: number; opened: number; later: number
+  downloading: number; downloaded: number; failed: number; installed: number
+}
+type DeviceProgress = {
+  device_id: number; state: string; progress: number; error: string; state_at: string; offered_at?: string | null
+  notified_at?: string | null; notify_count: number; shown_at?: string | null; opened_at?: string | null
+  downloaded_at?: string | null; installed_at?: string | null; failed_at?: string | null; updated_at: string
+  device_ref: string; device_name: string; os_name: string; os_version: string; app_version: string
+  user_id: number | null; email: string; last_seen_at: string; online: boolean
+}
+
+const stateLook: Record<string, { label: string; color: 'default' | 'info' | 'warning' | 'success' | 'error' }> = {
+  offered: { label: 'offered', color: 'default' }, notified: { label: 'notified', color: 'info' },
+  opened: { label: 'opened', color: 'info' }, later: { label: 'later', color: 'default' },
+  downloading: { label: 'downloading', color: 'warning' }, downloaded: { label: 'downloaded', color: 'warning' },
+  installing: { label: 'installing', color: 'warning' }, failed: { label: 'failed', color: 'error' },
+  installed: { label: 'installed', color: 'success' }, '': { label: 'notice sent', color: 'default' },
+}
+
+/** Follows a release on the devices, from offered to installed. */
+function ProgressDialog({ release, onClose }: { release: Release | null; onClose: () => void }) {
+  const [state, setState] = useState('')
+  const [page, setPage] = useState(0)
+  const id = release?.id
+  const { data, error, loading, reload } = useLoad(
+    () => (id ? get<{ funnel: Funnel; devices: DeviceProgress[]; total: number }>(`/releases/${id}/progress?state=${state}&page=${page + 1}&per_page=25`) : Promise.resolve(null)),
+    [id, state, page])
+  useEffect(() => {
+    if (!id) return
+    const t = setInterval(() => reload(), 15_000)
+    return () => clearInterval(t)
+  }, [id, reload])
+  const f = data?.funnel
+  const steps: [string, string, number | undefined, string][] = [
+    ['In the audience', 'Reporting devices of this platform in the audience', f?.audience, ''],
+    ['Older version', 'Of those, running a version below this one', f?.outdated, ''],
+    ['Offered', 'Their update check returned this release', f?.offered, 'offered'],
+    ['Notified', 'An update notification was sent', f?.notified, 'notified'],
+    ['Shown', 'The app showed the notification', f?.shown, ''],
+    ['Opened', 'The user opened the update', f?.opened, 'opened'],
+    ['Downloading', 'Downloading now', f?.downloading, 'downloading'],
+    ['Downloaded', 'Downloaded and verified', f?.downloaded, 'downloaded'],
+    ['Failed', 'The last attempt failed', f?.failed, 'failed'],
+    ['Later', 'The user put it off', f?.later, 'later'],
+    ['Installed', 'Now runs this version or newer', f?.installed, 'installed'],
+  ]
+  return (
+    <Dialog open={release !== null} onClose={onClose} fullWidth maxWidth="lg"
+      TransitionProps={{ onExited: () => { setState(''); setPage(0) } }}>
+      <DialogTitle>{release ? `${platformName(release.platform)} ${release.version_name}: update progress` : ''}</DialogTitle>
+      <DialogContent>
+        {error && <ErrorBox error={error} onRetry={reload} />}
+        <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap" sx={{ mb: 2 }}>
+          {steps.map(([label, tip, n, filter]) => (
+            <Tooltip key={label} title={tip}>
+              <Chip label={`${label}: ${n ?? '…'}`} variant={state === filter && filter ? 'filled' : 'outlined'}
+                color={label === 'Installed' ? 'success' : label === 'Failed' && n ? 'error' : 'default'}
+                onClick={filter ? () => { setPage(0); setState(state === filter ? '' : filter) } : undefined} />
+            </Tooltip>
+          ))}
+          <Chip label="Not installed yet" variant={state === 'pending' ? 'filled' : 'outlined'}
+            onClick={() => { setPage(0); setState(state === 'pending' ? '' : 'pending') }} />
+        </Stack>
+        {loading && !data ? <Loading /> : (
+          <TableContainer component={Paper} variant="outlined">
+            <Table size="small">
+              <TableHead>
+                <TableRow>
+                  <TableCell>Device</TableCell><TableCell>Account</TableCell><TableCell>Runs</TableCell><TableCell>State</TableCell>
+                  <TableCell align="right">Notified</TableCell><TableCell>Changed</TableCell>
+                </TableRow>
+              </TableHead>
+              <TableBody>
+                {data?.devices.length === 0 && <EmptyRow cols={6} text="No devices in this state yet. Devices appear once their update check offers the release or a notification is sent." />}
+                {data?.devices.map((d) => {
+                  const look = stateLook[d.state] ?? { label: d.state, color: 'default' as const }
+                  return (
+                    <TableRow key={d.device_id} hover>
+                      <TableCell>
+                        <Stack direction="row" spacing={1} alignItems="center">
+                          <Box sx={{ width: 8, height: 8, borderRadius: '50%', flexShrink: 0, bgcolor: d.online ? 'success.main' : 'grey.500' }} title={d.online ? 'online' : 'offline'} />
+                          <Box>
+                            <Typography variant="body2">{d.device_name || d.os_name || 'device'}</Typography>
+                            <Typography variant="caption" color="text.secondary">{[d.os_name, d.os_version].filter(Boolean).join(' ')}</Typography>
+                          </Box>
+                        </Stack>
+                      </TableCell>
+                      <TableCell>{d.email || <Typography variant="body2" color="text.secondary">guest</Typography>}</TableCell>
+                      <TableCell>{d.app_version || '–'}</TableCell>
+                      <TableCell sx={{ minWidth: 160 }}>
+                        <Chip size="small" color={look.color} label={look.label} />
+                        {d.state === 'downloading' && <LinearProgress variant="determinate" value={d.progress} sx={{ mt: 0.5 }} />}
+                        {d.state === 'failed' && d.error && <Typography variant="caption" color="error" component="div">{d.error}</Typography>}
+                      </TableCell>
+                      <TableCell align="right">{d.notify_count || '–'}</TableCell>
+                      <TableCell sx={{ whiteSpace: 'nowrap' }}><Tooltip title={when(d.updated_at)}><span>{ago(d.updated_at)}</span></Tooltip></TableCell>
+                    </TableRow>
+                  )
+                })}
+              </TableBody>
+            </Table>
+          </TableContainer>
+        )}
+        <TablePagination component="div" count={data?.total ?? 0} page={page} rowsPerPage={25} rowsPerPageOptions={[25]} onPageChange={(_, p) => setPage(p)} />
+      </DialogContent>
+      <DialogActions><Button onClick={onClose}>Close</Button></DialogActions>
+    </Dialog>
   )
 }
 
