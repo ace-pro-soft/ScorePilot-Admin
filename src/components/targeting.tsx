@@ -9,8 +9,6 @@ export type Target = {
   online: boolean
   active_days: number
   platforms: string[]
-  first_seen_from: string | null
-  first_seen_to: string | null
   installed_from: string | null
   installed_to: string | null
 }
@@ -18,7 +16,7 @@ export type Target = {
 export type Reach = { devices: number; online: number; accounts: number }
 
 export const emptyTarget = (): Target => ({
-  online: true, active_days: 0, platforms: [], first_seen_from: null, first_seen_to: null, installed_from: null, installed_to: null,
+  online: true, active_days: 0, platforms: [], installed_from: null, installed_to: null,
 })
 
 export const devicePlatforms: { id: string; label: string }[] = [
@@ -45,21 +43,18 @@ export function targetSummary(t: Partial<Target>) {
   const parts: string[] = []
   parts.push(t.online ? 'online now' : t.active_days ? `active in the last ${t.active_days} days` : 'all devices')
   if (t.platforms?.length) parts.push(t.platforms.join(', '))
-  const range = (label: string, from?: string | null, to?: string | null) => {
-    if (from && to) parts.push(`${label} ${day(from)} – before ${day(to)}`)
-    else if (from) parts.push(`${label} on or after ${day(from)}`)
-    else if (to) parts.push(`${label} before ${day(to)}`)
-  }
-  range('first seen', t.first_seen_from, t.first_seen_to)
-  range('installed', t.installed_from, t.installed_to)
+  const from = t.installed_from
+  const to = t.installed_to
+  if (from && to) parts.push(`installed ${day(from)} – before ${day(to)}`)
+  else if (from) parts.push(`installed on or after ${day(from)}`)
+  else if (to) parts.push(`installed before ${day(to)}`)
   return parts.join(' · ')
 }
 
 export const targetInvalid = (t: Target) =>
-  (!!t.first_seen_from && !!t.first_seen_to && t.first_seen_from >= t.first_seen_to)
-  || (!!t.installed_from && !!t.installed_to && t.installed_from >= t.installed_to)
+  !!t.installed_from && !!t.installed_to && t.installed_from >= t.installed_to
 
-/** Online now / active lately / everyone, platforms, and first-seen and install date ranges. */
+/** Online now / active lately / everyone, platforms, and an install date range. */
 export function TargetFields({ value, onChange }: { value: Target; onChange: (t: Target) => void }) {
   const set = (patch: Partial<Target>) => onChange({ ...value, ...patch })
   const who = value.online ? 'online' : value.active_days ? 'active' : 'all'
@@ -90,8 +85,6 @@ export function TargetFields({ value, onChange }: { value: Target; onChange: (t:
         ))}
         <Typography variant="caption" color="text.secondary" sx={{ alignSelf: 'center' }}>none ticked: all platforms</Typography>
       </FormGroup>
-      <DateRange label="First seen" from={value.first_seen_from} to={value.first_seen_to}
-        onChange={(from, to) => set({ first_seen_from: from, first_seen_to: to })} />
       <DateRange label="Installed" from={value.installed_from} to={value.installed_to}
         onChange={(from, to) => set({ installed_from: from, installed_to: to })} />
     </Stack>

@@ -29,7 +29,12 @@ type Release = {
   uploaded_by: string
   published_at?: string | null
   created_at: string
-  base: boolean
+  /** Windows: the setup program uploaded with the update zip (file). */
+  setup_file: string
+  setup_size: number
+  setup_sha256: string
+  setup_object_key: string
+  setup_downloads: number
   audience: AudienceKind
   installed_from?: string | null
   installed_to?: string | null
@@ -44,6 +49,8 @@ type Release = {
 type VersionCount = { version: string; devices: number }
 type ReleasesResponse = {
   releases: Release[]; versions: Record<string, VersionCount[]>; package: string; cert_pinned: boolean
+  /** The release the website hands out, by website platform (android, win-x64-setup, win-x64, ...). */
+  website?: Record<string, number>
   storage?: { kind: 'r2' | 'local'; bucket?: string; public_links?: boolean }
 }
 type Preview = { devices: number; outdated: number; users: number; sample: UserRef[]; versions: VersionCount[] }
@@ -53,14 +60,29 @@ const mb = (bytes: number) => `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 const platformNames: Record<string, string> = {
   android: 'Android',
   'win-x64': 'Windows',
-  'win-x64-setup': 'Windows installer',
+  'win-x64-setup': 'Windows installer (old)',
   'linux-x64': 'Linux',
   'osx-arm64': 'macOS (Apple silicon)',
   'osx-x64': 'macOS (Intel)',
 }
 const platformName = (platform: string) => platformNames[platform] ?? platform
-/** The Windows installer is only a website download, never an update. */
+/** A setup program uploaded alone (before Windows releases had both files): a website download, never an update. */
 const isInstaller = (platform: string) => platform === 'win-x64-setup'
+
+/** The website only hands out versions whose last number is even (1.2.4, 1.2.6); odd ones are updates only. */
+const isEven = (version: string) => {
+  const nums: number[] = []
+  for (const p of version.split(/[.-]/)) {
+    if (!/^\d+$/.test(p)) break
+    nums.push(Number(p))
+  }
+  return nums.length > 0 && nums[nums.length - 1] % 2 === 0
+}
+
+/** The website platforms shown in the page header (win-x64 is the zip of the same release as win-x64-setup). */
+const websiteNames: [string, string][] = [
+  ['android', 'Android'], ['win-x64-setup', 'Windows'], ['osx-arm64', 'macOS (Apple silicon)'], ['osx-x64', 'macOS (Intel)'], ['linux-x64', 'Linux'],
+]
 
 const day = (iso?: string | null) =>
   iso ? new Date(iso).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }) : ''
@@ -111,20 +133,16 @@ export default function Releases() {
   const [following, setFollowing] = useState<Release | null>(null)
   if (loading && !data) return error ? <ErrorBox error={error} onRetry={reload} /> : <Loading />
   const releases = data?.releases ?? []
-  const platforms = [...new Set(releases.map((r) => r.platform))]
-  // What the website hands out: the base release, else the newest published one for everyone.
-  const website = platforms.map((p) => {
-    const mine = releases.filter((r) => r.platform === p && r.status === 'published')
-    return mine.find((r) => r.base) ?? mine.find((r) => r.audience === 'all')
-  }).filter((r): r is Release => !!r)
+  // What the website hands out: per platform, the newest published release for everyone with an even version.
+  const websiteIds = new Set(Object.values(data?.website ?? {}))
+  const website = websiteNames.flatMap(([key, name]) => {
+    const r = releases.find((x) => x.id === data?.website?.[key])
+    return r ? [`${name} ${r.version_name}`] : []
+  })
   const onVersion = (r: Release) => data?.versions?.[r.platform]?.find((v) => v.version === r.version_name)?.devices ?? 0
 
   const act = (r: Release, action: 'publish' | 'withdraw', ok: string) =>
     run(() => post(`/releases/${r.id}/${action}`), ok).then((done) => { if (done) reload() })
-  const setBase = (r: Release, on: boolean) =>
-    run(() => (on ? post(`/releases/${r.id}/base`) : api('DELETE', `/releases/${r.id}/base`)),
-      on ? `The website now hands out ${platformName(r.platform)} ${r.version_name}` : `${r.version_name} is no longer the website download`)
-      .then((done) => { if (done) reload() })
   const remove = (r: Release) =>
     run(() => api('DELETE', `/releases/${r.id}`), 'Release deleted').then((done) => { if (done) reload() })
 
@@ -133,7 +151,7 @@ export default function Releases() {
       <PageHeader
         title="App releases"
         subtitle={[
-          website.length > 0 ? `Website download: ${website.map((r) => `${platformName(r.platform)} ${r.version_name}${r.base ? ' (base)' : ''}`).join(' · ')}` : '',
+          `Website download (newest even version): ${website.length > 0 ? website.join(' · ') : 'none yet'}`,
           data?.storage?.kind === 'r2' ? `Storage: Cloudflare R2 (${data.storage.bucket})` : 'Storage: this server',
         ].filter(Boolean).join('  ·  ')}
         actions={writable && <Button variant="contained" onClick={() => setUploadOpen(true)}>Upload</Button>}
@@ -161,11 +179,18 @@ export default function Releases() {
                     <Tooltip title={r.notes ? <span style={{ whiteSpace: 'pre-line' }}>{r.notes}</span> : ''}>
                       <Typography fontWeight={600}>{r.version_name}</Typography>
                     </Tooltip>
-                    {r.base && (
-                      <Tooltip title="Website download"><Chip size="small" color="success" label="base" /></Tooltip>
+                    {websiteIds.has(r.id) && (
+                      <Tooltip title="The website hands this out: the newest published version for everyone that ends in an even number">
+                        <Chip size="small" color="success" label="website" />
+                      </Tooltip>
+                    )}
+                    {!isInstaller(r.platform) && !isEven(r.version_name) && (
+                      <Tooltip title="Odd version: installed apps get it as an update, the website keeps the newest even version">
+                        <Chip size="small" variant="outlined" label="update only" />
+                      </Tooltip>
                     )}
                   </Stack>
-                  <Tooltip title={`SHA-256 ${r.sha256} · uploaded ${when(r.created_at)} by ${r.uploaded_by}`}>
+                  <Tooltip title={`${r.file}${r.setup_file ? ` + ${r.setup_file}` : ''} · SHA-256 ${r.sha256} · uploaded ${when(r.created_at)} by ${r.uploaded_by}`}>
                     <Typography variant="caption" color="text.secondary" sx={{ whiteSpace: 'nowrap' }}>
                       code {r.version_code}{r.published_at ? ` · ${day(r.published_at)}` : ''}
                     </Typography>
@@ -182,8 +207,19 @@ export default function Releases() {
                 </TableCell>
                 <TableCell>{isInstaller(r.platform) ? '–' : <AudienceChip release={r} />}</TableCell>
                 <TableCell align="right" sx={{ whiteSpace: 'nowrap' }}>
-                  <Typography variant="body2">{mb(r.size)}</Typography>
-                  <Typography variant="caption" color="text.secondary">{r.downloads} {r.downloads === 1 ? 'download' : 'downloads'}{r.object_key ? ' · R2' : ''}</Typography>
+                  {r.setup_file ? (
+                    <>
+                      <Typography variant="body2">zip {mb(r.size)} · setup {mb(r.setup_size)}</Typography>
+                      <Typography variant="caption" color="text.secondary" component="div">
+                        {r.downloads} zip · {r.setup_downloads} setup {r.setup_downloads === 1 ? 'download' : 'downloads'}{r.object_key ? ' · R2' : ''}
+                      </Typography>
+                    </>
+                  ) : (
+                    <>
+                      <Typography variant="body2">{mb(r.size)}</Typography>
+                      <Typography variant="caption" color="text.secondary">{r.downloads} {r.downloads === 1 ? 'download' : 'downloads'}{r.object_key ? ' · R2' : ''}</Typography>
+                    </>
+                  )}
                 </TableCell>
                 <TableCell align="right">{isInstaller(r.platform) ? '–' : onVersion(r)}</TableCell>
                 <TableCell align="right" sx={{ width: 250, minWidth: 210, '& .MuiButton-root': { whiteSpace: 'nowrap' } }}>
@@ -193,9 +229,6 @@ export default function Releases() {
                   {writable && <>
                     <Button size="small" onClick={() => setEditing(r)}>Edit</Button>
                     {r.status !== 'withdrawn' && !isInstaller(r.platform) && <Button size="small" onClick={() => setTargeting(r)}>Audience</Button>}
-                    {r.status === 'published' && (
-                      <Button size="small" disabled={busy} onClick={() => setBase(r, !r.base)}>{r.base ? 'Unset base' : 'Make base'}</Button>
-                    )}
                     {r.status !== 'published' && (
                       <Button size="small" variant="contained" disabled={busy}
                         onClick={() => act(r, 'publish', `${platformName(r.platform)} ${r.version_name} is now offered to: ${audienceLabel(r).toLowerCase()}`)}>Publish</Button>
@@ -448,27 +481,48 @@ function uploadRelease(form: FormData, onProgress: (pct: number) => void): Promi
   })
 }
 
+const windowsFile = /^(?:XWillWin|ScorePilot)-(\d{1,3}\.\d{1,2}\.\d{1,2})-win-x64(-setup\.exe|\.zip)$/
+
+/** What is wrong with the chosen files, or '' (the server checks again). */
+function uploadProblem(files: File[]) {
+  if (files.length === 0) return ''
+  const win = files.map((f) => f.name.match(windowsFile))
+  if (win.some(Boolean)) {
+    const zip = win.find((m) => m?.[2] === '.zip')
+    const setup = win.find((m) => m?.[2] === '-setup.exe')
+    if (files.length !== 2 || !zip || !setup) return 'Windows needs both files: XWillWin-x.y.z-win-x64-setup.exe and XWillWin-x.y.z-win-x64.zip.'
+    if (zip[1] !== setup[1]) return `The setup program is ${setup[1]} but the zip is ${zip[1]}. Choose both files of the same version.`
+    return ''
+  }
+  return files.length > 1 ? 'Choose one file. Only Windows takes two (the setup program and the zip).' : ''
+}
+
 function UploadDialog({ open, onClose, onDone }: { open: boolean; onClose: () => void; onDone: () => void }) {
   const { run } = useAction()
-  const [file, setFile] = useState<File | null>(null)
+  const [files, setFiles] = useState<File[]>([])
   const [notes, setNotes] = useState('')
   const [required, setRequired] = useState(false)
   const [progress, setProgress] = useState<number | null>(null)
+  const problem = uploadProblem(files)
+  const version = files.map((f) => f.name.match(windowsFile)?.[1]).find(Boolean)
   const close = () => {
     if (progress !== null) return
-    setFile(null); setNotes(''); setRequired(false)
+    setFiles([]); setNotes(''); setRequired(false)
     onClose()
   }
+  // Each pick adds to the chosen files (a file of the same name replaces the earlier one).
+  const pick = (picked: File[]) =>
+    setFiles((prev) => [...prev.filter((p) => !picked.some((n) => n.name === p.name)), ...picked])
   const submit = async () => {
-    if (!file) return
+    if (files.length === 0 || problem) return
     const form = new FormData()
-    form.append('file', file)
+    for (const f of files) form.append('file', f)
     form.append('notes', notes)
     form.append('required', String(required))
     setProgress(0)
     const ok = await run(() => uploadRelease(form, setProgress), 'Uploaded as a draft')
     setProgress(null)
-    if (ok) { onDone(); setFile(null); setNotes(''); setRequired(false); onClose() }
+    if (ok) { onDone(); setFiles([]); setNotes(''); setRequired(false); onClose() }
   }
   return (
     <Dialog open={open} onClose={close} fullWidth maxWidth="sm">
@@ -477,11 +531,25 @@ function UploadDialog({ open, onClose, onDone }: { open: boolean; onClose: () =>
         <Stack spacing={2} sx={{ mt: 1 }}>
           <Box>
             <Button variant="outlined" component="label" disabled={progress !== null}>
-              Choose file
-              <input hidden type="file" accept=".apk,.zip,.exe,.AppImage,.dmg,application/vnd.android.package-archive,application/zip"
-                onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
+              {files.length ? 'Add file' : 'Choose files'}
+              <input hidden type="file" multiple accept=".apk,.zip,.exe,.AppImage,.dmg,application/vnd.android.package-archive,application/zip"
+                onChange={(e) => { pick(Array.from(e.target.files ?? [])); e.target.value = '' }} />
             </Button>
-            <Typography variant="body2" sx={{ mt: 1 }}>{file ? `${file.name} · ${mb(file.size)}` : 'APK, XWillWin-1.2.3-win-x64.zip, XWillWin-1.2.3-win-x64-setup.exe, .AppImage, .dmg'}</Typography>
+            {files.length > 0 && (
+              <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap" sx={{ mt: 1 }}>
+                {files.map((f) => (
+                  <Chip key={f.name} label={`${f.name} · ${mb(f.size)}`} disabled={progress !== null}
+                    onDelete={() => setFiles((prev) => prev.filter((p) => p.name !== f.name))} />
+                ))}
+              </Stack>
+            )}
+            <Typography variant="body2" color={problem ? 'error' : 'text.secondary'} sx={{ mt: 1 }}>
+              {problem || (files.length === 0
+                ? 'Android: the APK. Windows: both files of one version, XWillWin-1.2.3-win-x64-setup.exe (website download) and XWillWin-1.2.3-win-x64.zip (what the app updates from). macOS and Linux: the .dmg or .AppImage.'
+                : version && !isEven(version)
+                  ? `${version} is an odd version: installed apps get it as an update; the website keeps the newest even version.`
+                  : '')}
+            </Typography>
           </Box>
           <TextField label="What's new" value={notes} onChange={(e) => setNotes(e.target.value)} multiline minRows={3}
             inputProps={{ maxLength: 4000 }} />
@@ -497,7 +565,7 @@ function UploadDialog({ open, onClose, onDone }: { open: boolean; onClose: () =>
       </DialogContent>
       <DialogActions>
         <Button onClick={close} disabled={progress !== null}>Cancel</Button>
-        <Button variant="contained" disabled={!file || progress !== null} onClick={submit}>Upload</Button>
+        <Button variant="contained" disabled={files.length === 0 || !!problem || progress !== null} onClick={submit}>Upload</Button>
       </DialogActions>
     </Dialog>
   )

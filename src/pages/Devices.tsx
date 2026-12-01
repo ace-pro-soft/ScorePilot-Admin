@@ -35,8 +35,6 @@ export default function Devices() {
   const [platform, setPlatform] = useState('')
   const [q, setQ] = useState('')
   const [search, setSearch] = useState('')
-  const [seenFrom, setSeenFrom] = useState('')
-  const [seenTo, setSeenTo] = useState('')
   const [instFrom, setInstFrom] = useState('')
   const [instTo, setInstTo] = useState('')
   const [page, setPage] = useState(0)
@@ -44,7 +42,7 @@ export default function Devices() {
   const params = new URLSearchParams({ status, page: String(page + 1), per_page: '50' })
   if (platform) params.set('platform', platform)
   if (search) params.set('q', search)
-  const dates: [string, string][] = [['first_seen_from', seenFrom], ['first_seen_to', seenTo], ['installed_from', instFrom], ['installed_to', instTo]]
+  const dates: [string, string][] = [['installed_from', instFrom], ['installed_to', instTo]]
   for (const [k, v] of dates) if (v) params.set(k, fromDateInput(v)!)
   const query = params.toString()
   const { data, error, loading, reload } = useLoad(() => get<DevicesResponse>(`/devices?${query}`), [query])
@@ -59,7 +57,6 @@ export default function Devices() {
   const filterTarget: Partial<Target> = {
     online: status === 'online', active_days: { '24h': 1, '7d': 7, '30d': 30 }[status] ?? 0,
     platforms: platform ? [platform] : [],
-    first_seen_from: fromDateInput(seenFrom), first_seen_to: fromDateInput(seenTo),
     installed_from: fromDateInput(instFrom), installed_to: fromDateInput(instTo),
   }
   const resetPage = <T,>(fn: (v: T) => void) => (v: T) => { setPage(0); fn(v) }
@@ -101,12 +98,10 @@ export default function Devices() {
             InputProps={{ startAdornment: <InputAdornment position="start"><SearchIcon /></InputAdornment> }} />
         </Stack>
         <Stack direction={{ xs: 'column', md: 'row' }} spacing={2} useFlexGap flexWrap="wrap" sx={{ mt: 2 }}>
-          <TextField type="date" size="small" label="First seen on or after" value={seenFrom} InputLabelProps={{ shrink: true }} onChange={(e) => resetPage(setSeenFrom)(e.target.value)} />
-          <TextField type="date" size="small" label="First seen before" value={seenTo} InputLabelProps={{ shrink: true }} onChange={(e) => resetPage(setSeenTo)(e.target.value)} />
           <TextField type="date" size="small" label="Installed on or after" value={instFrom} InputLabelProps={{ shrink: true }} onChange={(e) => resetPage(setInstFrom)(e.target.value)} />
           <TextField type="date" size="small" label="Installed before" value={instTo} InputLabelProps={{ shrink: true }} onChange={(e) => resetPage(setInstTo)(e.target.value)} />
-          {(seenFrom || seenTo || instFrom || instTo) && (
-            <Button size="small" onClick={() => { setPage(0); setSeenFrom(''); setSeenTo(''); setInstFrom(''); setInstTo('') }}>Clear dates</Button>
+          {(instFrom || instTo) && (
+            <Button size="small" onClick={() => { setPage(0); setInstFrom(''); setInstTo('') }}>Clear dates</Button>
           )}
         </Stack>
       </Paper>
