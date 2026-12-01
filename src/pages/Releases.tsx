@@ -1,10 +1,10 @@
 import { useState } from 'react'
 import { Link as RouterLink } from 'react-router-dom'
 import {
-  Box, Button, Chip, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, LinearProgress, Link, Paper, Stack,
-  Switch, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, TextField, Tooltip, Typography,
+  Box, Button, Chip, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, LinearProgress, Link, MenuItem, Paper,
+  Stack, Switch, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, TextField, Tooltip, Typography,
 } from '@mui/material'
-import { ApiError, api, get, patch, post, token } from '../api'
+import { ApiError, api, get, patch, post, put, token } from '../api'
 import { useAuth } from '../auth'
 import { EmptyRow, ErrorBox, Loading, PageHeader, StatusChip, useAction, useLoad, when } from '../components/common'
 
@@ -30,6 +30,8 @@ type Release = {
   setup_sha256: string
   setup_object_key: string
   setup_downloads: number
+  /** Chosen by hand as its platform's website download. */
+  website_chosen: boolean
   object_key: string
 }
 
@@ -40,6 +42,8 @@ type ReleasesResponse = {
   targets?: Record<string, { chosen: number; waiting: number }>
   /** The release the website hands out, by website platform (android, win-x64-setup, win-x64, ...). */
   website?: Record<string, number>
+  /** Per release platform, what the website would hand out with none chosen by hand (the newest even version). */
+  website_auto?: Record<string, number>
   storage?: { kind: 'r2' | 'local'; bucket?: string; public_links?: boolean }
 }
 
@@ -92,7 +96,7 @@ export default function Releases() {
   const websiteIds = new Set(Object.values(data?.website ?? {}))
   const website = websiteNames.flatMap(([key, name]) => {
     const r = releases.find((x) => x.id === data?.website?.[key])
-    return r ? [`${name} ${r.version_name}`] : []
+    return r ? [`${name} ${r.version_name}${r.website_chosen ? ' (chosen)' : ''}`] : []
   })
   const onVersion = (r: Release) => data?.versions?.[r.platform]?.find((v) => v.version === r.version_name)?.devices ?? 0
 
@@ -106,7 +110,7 @@ export default function Releases() {
       <PageHeader
         title="App releases"
         subtitle={[
-          `Website download (newest even version): ${website.length > 0 ? website.join(' · ') : 'none yet'}`,
+          `Website download: ${website.length > 0 ? website.join(' · ') : 'none yet'}`,
           data?.storage?.kind === 'r2' ? `Storage: Cloudflare R2 (${data.storage.bucket})` : 'Storage: this server',
         ].filter(Boolean).join('  ·  ')}
         actions={writable && <Button variant="contained" onClick={() => setUploadOpen(true)}>Upload</Button>}
@@ -114,6 +118,7 @@ export default function Releases() {
       <Typography variant="body2" color="text.secondary" sx={{ mt: -2, mb: 2 }}>
         Installed apps update only to the version chosen for them on the <Link component={RouterLink} to="/devices">Devices</Link> page.
       </Typography>
+      <WebsitePanel releases={releases} auto={data?.website_auto ?? {}} writable={writable} onDone={reload} />
       <TableContainer component={Paper}>
         <Table size="small">
           <TableHead>
@@ -140,7 +145,7 @@ export default function Releases() {
                         <Typography fontWeight={600}>{r.version_name}</Typography>
                       </Tooltip>
                       {websiteIds.has(r.id) && (
-                        <Tooltip title="The website hands this out: the newest published version that ends in an even number">
+                        <Tooltip title={r.website_chosen ? 'The website hands this out: chosen by hand' : 'The website hands this out: the newest published version that ends in an even number'}>
                           <Chip size="small" color="success" label="website" />
                         </Tooltip>
                       )}
@@ -214,6 +219,52 @@ export default function Releases() {
       <UploadDialog open={uploadOpen} onClose={() => setUploadOpen(false)} onDone={reload} />
       <EditDialog release={editing} onClose={() => setEditing(null)} onDone={reload} />
     </>
+  )
+}
+
+/** The release platforms whose website download can be chosen (a Windows release brings its setup program and zip). */
+const websiteChoices = ['win-x64', 'android', 'osx-arm64', 'osx-x64', 'linux-x64']
+
+/** Per platform, the release the website hands out: automatic (the newest even version) or chosen by hand. */
+function WebsitePanel({ releases, auto, writable, onDone }: {
+  releases: Release[]; auto: Record<string, number>; writable: boolean; onDone: () => void
+}) {
+  const { run, busy } = useAction()
+  const platforms = websiteChoices.filter((p) => releases.some((r) => r.platform === p && r.status === 'published'))
+  if (platforms.length === 0) return null
+  const choose = (p: string, id: number, options: Release[]) => {
+    const r = options.find((x) => x.id === id)
+    const ok = r
+      ? `The website now hands out ${platformName(p)} ${r.version_name}`
+      : `The website hands out the newest even ${platformName(p)} version again`
+    run(() => put('/releases/website', { platform: p, release_id: id }), ok).then((done) => { if (done) onDone() })
+  }
+  return (
+    <Paper variant="outlined" sx={{ p: 2, mb: 2 }}>
+      <Typography variant="subtitle2" sx={{ mb: 1.5 }}>Website download</Typography>
+      <Stack direction={{ xs: 'column', md: 'row' }} spacing={2} useFlexGap flexWrap="wrap">
+        {platforms.map((p) => {
+          // Newest first; a Windows release needs its setup program, which is what the website hands out.
+          const options = releases
+            .filter((r) => r.platform === p && r.status === 'published' && (p !== 'win-x64' || r.setup_file))
+            .sort((a, b) => b.version_code - a.version_code)
+          const chosen = options.find((r) => r.website_chosen)
+          const automatic = releases.find((r) => r.id === auto[p])
+          return (
+            <TextField key={p} select size="small" label={platformName(p)} value={chosen?.id ?? 0} disabled={!writable || busy}
+              sx={{ minWidth: 280 }} onChange={(e) => choose(p, Number(e.target.value), options)}>
+              <MenuItem value={0}>Automatic: newest even version{automatic ? ` (${automatic.version_name})` : ' (none yet)'}</MenuItem>
+              {options.map((r) => (
+                <MenuItem key={r.id} value={r.id}>{r.version_name}{isEven(r.version_name) ? '' : ' (odd version)'}</MenuItem>
+              ))}
+            </TextField>
+          )
+        })}
+      </Stack>
+      <Typography variant="caption" color="text.secondary" component="div" sx={{ mt: 1 }}>
+        A version chosen here stays on the website until you choose another, go back to automatic, or withdraw it.
+      </Typography>
+    </Paper>
   )
 }
 
