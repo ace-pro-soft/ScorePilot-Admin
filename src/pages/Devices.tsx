@@ -1,13 +1,14 @@
 import { useEffect, useState } from 'react'
 import { Link as RouterLink } from 'react-router-dom'
 import {
-  Box, Button, Chip, Grid, InputAdornment, Link, MenuItem, Paper, Stack, Table, TableBody, TableCell,
-  TableContainer, TableHead, TablePagination, TableRow, TextField, Tooltip, Typography,
+  Alert, Box, Button, Checkbox, Chip, Dialog, DialogActions, DialogContent, DialogTitle, Grid, InputAdornment, LinearProgress,
+  Link, MenuItem, Paper, Stack, Table, TableBody, TableCell, TableContainer, TableHead, TablePagination, TableRow, TextField,
+  Tooltip, Typography,
 } from '@mui/material'
 import SearchIcon from '@mui/icons-material/Search'
-import { get } from '../api'
+import { ApiError, get, post } from '../api'
 import { useAuth } from '../auth'
-import { EmptyRow, ErrorBox, Kpi, Loading, PageHeader, ago, useLoad, when } from '../components/common'
+import { EmptyRow, ErrorBox, Kpi, Loading, PageHeader, ago, useLoad, useToast, when } from '../components/common'
 import { devicePlatforms, fromDateInput, type Target } from '../components/targeting'
 import { MessageDialog } from './Messages'
 
@@ -16,95 +17,183 @@ type DeviceRow = {
   app_version: string; app_version_code: number; device_name: string; os_name: string; os_version: string; last_ip: string
   install_source: string; install_version: string; installed_at: string | null; first_seen_at: string; last_seen_at: string
   online: boolean
+  /** The version chosen for the device to update to (0: none), and how far it has got. */
+  target_release_id: number; target_version: string; target_code: number; target_platform: string; target_status: string
+  target_set_at: string | null; target_set_by: string
+  update_state: string; update_progress: number; update_error: string; update_state_at: string | null; notified_at: string | null
 }
 type Summary = {
   online: number; active_24h: number; active_7d: number; active_30d: number; total: number
   by_platform: { platform: string; online: number; total: number }[] | null
 }
-type DevicesResponse = { devices: DeviceRow[]; total: number; summary: Summary; online_window_seconds: number }
+type VersionCount = { version: string; devices: number }
+type DevicesResponse = { devices: DeviceRow[]; total: number; summary: Summary; versions: VersionCount[]; online_window_seconds: number }
+type Release = { id: number; platform: string; version_code: number; version_name: string; status: string; required: boolean }
+type TargetResult = { devices: number; set: number; notified: number; other_platform: number; up_to_date: number }
+/** Who a version is set for: the ticked devices, or every device the filters match. */
+type Selection = { device_ids: number[] } | { all: true; filter: Record<string, string> }
 
 const statuses = [
-  { id: 'online', label: 'Online now' }, { id: '24h', label: 'Active in 24 hours' }, { id: '7d', label: 'Active in 7 days' },
-  { id: '30d', label: 'Active in 30 days' }, { id: 'all', label: 'All devices' },
+  { id: 'all', label: 'All devices' }, { id: 'online', label: 'Online now' }, { id: '24h', label: 'Active in 24 hours' },
+  { id: '7d', label: 'Active in 7 days' }, { id: '30d', label: 'Active in 30 days' },
 ]
 
-/** App installations: who is online now and lately, by platform, version and install date. */
+const platformNames: Record<string, string> = {
+  android: 'Android', 'win-x64': 'Windows', 'linux-x64': 'Linux', 'osx-arm64': 'macOS (Apple silicon)', 'osx-x64': 'macOS (Intel)',
+}
+
+/** The release platform a device updates from (as the server works it out). '' for a Mac that hasn't checked yet. */
+function updatePlatformOf(d: DeviceRow) {
+  if (d.update_platform) return d.update_platform
+  const p = d.platform.toLowerCase()
+  if (p === 'android') return 'android'
+  if (['windows', 'win-x64', 'win', 'win32'].includes(p)) return 'win-x64'
+  if (['linux', 'linux-x64'].includes(p)) return 'linux-x64'
+  if (p === 'osx-arm64' || p === 'osx-x64') return p
+  return ''
+}
+
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`
+
+/** App installations with their installed version and the version each is set to update to. */
 export default function Devices() {
   const { can } = useAuth()
-  const [status, setStatus] = useState('online')
+  const writable = can('ops.write')
+  const [status, setStatus] = useState('all')
   const [platform, setPlatform] = useState('')
+  const [version, setVersion] = useState('')
   const [q, setQ] = useState('')
   const [search, setSearch] = useState('')
   const [instFrom, setInstFrom] = useState('')
   const [instTo, setInstTo] = useState('')
   const [page, setPage] = useState(0)
   const [messaging, setMessaging] = useState(false)
-  const params = new URLSearchParams({ status, page: String(page + 1), per_page: '50' })
-  if (platform) params.set('platform', platform)
-  if (search) params.set('q', search)
-  const dates: [string, string][] = [['installed_from', instFrom], ['installed_to', instTo]]
-  for (const [k, v] of dates) if (v) params.set(k, fromDateInput(v)!)
-  const query = params.toString()
+  // Ticked devices (kept across pages), or every device the filters match.
+  const [picked, setPicked] = useState<Map<number, DeviceRow>>(new Map())
+  const [allMatching, setAllMatching] = useState(false)
+  const [setting, setSetting] = useState<{ selection: Selection; count: number; platforms: Set<string> | null } | null>(null)
+
+  const filter: Record<string, string> = { status }
+  if (platform) filter.platform = platform
+  if (version) filter.version = version
+  if (search) filter.q = search
+  if (instFrom) filter.installed_from = fromDateInput(instFrom)!
+  if (instTo) filter.installed_to = fromDateInput(instTo)!
+  const query = new URLSearchParams({ ...filter, page: String(page + 1), per_page: '50' }).toString()
   const { data, error, loading, reload } = useLoad(() => get<DevicesResponse>(`/devices?${query}`), [query])
 
-  // Online status changes by the minute: refresh while watching.
+  // Online status and update progress change by the minute: refresh while watching.
   useEffect(() => {
     const t = setInterval(() => reload(), 30_000)
     return () => clearInterval(t)
   }, [reload])
 
+  const clearPicks = () => { setPicked(new Map()); setAllMatching(false) }
+  // A filter change starts from the first page and an empty selection.
+  const onFilter = <T,>(fn: (v: T) => void) => (v: T) => { setPage(0); clearPicks(); fn(v) }
+
   const s = data?.summary
+  const rows = data?.devices ?? []
+  const total = data?.total ?? 0
+  const pageAll = rows.length > 0 && rows.every((d) => picked.has(d.id))
+  const pageSome = rows.some((d) => picked.has(d.id))
+  const count = allMatching ? total : picked.size
+  const togglePage = () => {
+    setAllMatching(false)
+    setPicked((prev) => {
+      const next = new Map(prev)
+      for (const d of rows) if (pageAll) next.delete(d.id); else next.set(d.id, d)
+      return next
+    })
+  }
+  const toggle = (d: DeviceRow) => {
+    setAllMatching(false)
+    setPicked((prev) => {
+      const next = new Map(prev)
+      if (next.has(d.id)) next.delete(d.id); else next.set(d.id, d)
+      return next
+    })
+  }
+  const setFor = (selection: Selection, n: number, devs: DeviceRow[] | null) =>
+    setSetting({ selection, count: n, platforms: devs ? new Set(devs.map(updatePlatformOf)) : null })
+  const setPicked_ = () => allMatching
+    ? setFor({ all: true, filter }, total, null)
+    : setFor({ device_ids: [...picked.keys()] }, picked.size, [...picked.values()])
+
   const filterTarget: Partial<Target> = {
     online: status === 'online', active_days: { '24h': 1, '7d': 7, '30d': 30 }[status] ?? 0,
     platforms: platform ? [platform] : [],
     installed_from: fromDateInput(instFrom), installed_to: fromDateInput(instTo),
   }
-  const resetPage = <T,>(fn: (v: T) => void) => (v: T) => { setPage(0); fn(v) }
 
   return (
     <>
       <PageHeader title="Devices"
-        subtitle={`Online: reported in the last ${Math.round((data?.online_window_seconds ?? 120) / 60)} minutes (the apps report every minute while open)`}
-        actions={can('content.write') && <Button variant="contained" onClick={() => setMessaging(true)}>Message these devices</Button>} />
+        subtitle="Every app installation and the version it runs. Tick devices and choose the version they update to."
+        actions={can('content.write') && <Button variant="outlined" onClick={() => setMessaging(true)}>Message these devices</Button>} />
       {s && (
         <Grid container spacing={2} sx={{ mb: 2 }}>
-          <Grid item xs={6} md={2.4}><Kpi label="Online now" value={s.online} tone={s.online ? 'good' : undefined} /></Grid>
+          <Grid item xs={6} md={2.4}><Kpi label="All devices" value={s.total} /></Grid>
+          <Grid item xs={6} md={2.4}><Kpi label="Online now" value={s.online} tone={s.online ? 'good' : undefined}
+            sub={`reported in the last ${Math.round((data?.online_window_seconds ?? 120) / 60)} minutes`} /></Grid>
           <Grid item xs={6} md={2.4}><Kpi label="Active in 24 hours" value={s.active_24h} /></Grid>
           <Grid item xs={6} md={2.4}><Kpi label="Active in 7 days" value={s.active_7d} /></Grid>
-          <Grid item xs={6} md={2.4}><Kpi label="Active in 30 days" value={s.active_30d} /></Grid>
-          <Grid item xs={12} md={2.4}><Kpi label="All devices" value={s.total} /></Grid>
+          <Grid item xs={12} md={2.4}><Kpi label="Active in 30 days" value={s.active_30d} /></Grid>
         </Grid>
-      )}
-      {s?.by_platform && s.by_platform.length > 0 && (
-        <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap" sx={{ mb: 2 }}>
-          {s.by_platform.map((p) => (
-            <Chip key={p.platform} variant="outlined" label={`${p.platform}: ${p.online} online / ${p.total}`}
-              onClick={devicePlatforms.some((x) => x.id === p.platform) ? () => { setPage(0); setPlatform(p.platform) } : undefined} />
-          ))}
-        </Stack>
       )}
       <Paper variant="outlined" sx={{ p: 2, mb: 2 }}>
         <Stack direction={{ xs: 'column', md: 'row' }} spacing={2} useFlexGap flexWrap="wrap">
-          <TextField select size="small" label="Status" value={status} onChange={(e) => resetPage(setStatus)(e.target.value)} sx={{ minWidth: 190 }}>
+          <TextField select size="small" label="Status" value={status} onChange={(e) => onFilter(setStatus)(e.target.value)} sx={{ minWidth: 180 }}>
             {statuses.map((x) => <MenuItem key={x.id} value={x.id}>{x.label}</MenuItem>)}
           </TextField>
-          <TextField select size="small" label="Platform" value={platform} onChange={(e) => resetPage(setPlatform)(e.target.value)} sx={{ minWidth: 150 }}
+          <TextField select size="small" label="Platform" value={platform} sx={{ minWidth: 150 }}
+            onChange={(e) => { onFilter(setPlatform)(e.target.value); setVersion('') }}
             SelectProps={{ displayEmpty: true }} InputLabelProps={{ shrink: true }}>
             <MenuItem value="">All</MenuItem>
-            {devicePlatforms.map((p) => <MenuItem key={p.id} value={p.id}>{p.label}</MenuItem>)}
+            {devicePlatforms.map((p) => (
+              <MenuItem key={p.id} value={p.id}>
+                {p.label}{s?.by_platform?.find((x) => x.platform === p.id) ? ` (${s.by_platform.find((x) => x.platform === p.id)!.total})` : ''}
+              </MenuItem>
+            ))}
+          </TextField>
+          <TextField select size="small" label="Installed version" value={version} onChange={(e) => onFilter(setVersion)(e.target.value)} sx={{ minWidth: 170 }}
+            SelectProps={{ displayEmpty: true }} InputLabelProps={{ shrink: true }}>
+            <MenuItem value="">Any</MenuItem>
+            {version && !data?.versions?.some((v) => v.version === version) && <MenuItem value={version}>{version}</MenuItem>}
+            {(data?.versions ?? []).map((v) => <MenuItem key={v.version} value={v.version}>{v.version} ({v.devices})</MenuItem>)}
           </TextField>
           <TextField size="small" placeholder="Device, device id or email" value={q} onChange={(e) => setQ(e.target.value)}
-            onKeyDown={(e) => { if (e.key === 'Enter') { setPage(0); setSearch(q.trim()) } }} sx={{ minWidth: 260 }}
+            onKeyDown={(e) => { if (e.key === 'Enter') onFilter(setSearch)(q.trim()) }} sx={{ minWidth: 240 }}
             InputProps={{ startAdornment: <InputAdornment position="start"><SearchIcon /></InputAdornment> }} />
         </Stack>
         <Stack direction={{ xs: 'column', md: 'row' }} spacing={2} useFlexGap flexWrap="wrap" sx={{ mt: 2 }}>
-          <TextField type="date" size="small" label="Installed on or after" value={instFrom} InputLabelProps={{ shrink: true }} onChange={(e) => resetPage(setInstFrom)(e.target.value)} />
-          <TextField type="date" size="small" label="Installed before" value={instTo} InputLabelProps={{ shrink: true }} onChange={(e) => resetPage(setInstTo)(e.target.value)} />
+          <TextField type="date" size="small" label="Installed on or after" value={instFrom} InputLabelProps={{ shrink: true }} onChange={(e) => onFilter(setInstFrom)(e.target.value)} />
+          <TextField type="date" size="small" label="Installed before" value={instTo} InputLabelProps={{ shrink: true }} onChange={(e) => onFilter(setInstTo)(e.target.value)} />
           {(instFrom || instTo) && (
-            <Button size="small" onClick={() => { setPage(0); setInstFrom(''); setInstTo('') }}>Clear dates</Button>
+            <Button size="small" onClick={() => { setPage(0); clearPicks(); setInstFrom(''); setInstTo('') }}>Clear dates</Button>
           )}
         </Stack>
       </Paper>
+      {count > 0 && (
+        <Alert severity="info" icon={false} sx={{ mb: 2, alignItems: 'center' }}
+          action={
+            <Stack direction="row" spacing={1}>
+              {writable && <Button variant="contained" size="small" onClick={setPicked_}>Set will-update version</Button>}
+              <Button size="small" onClick={clearPicks}>Clear</Button>
+            </Stack>
+          }>
+          {allMatching
+            ? <><b>All {plural(total, 'matching device')}</b> are selected.</>
+            : <>
+                <b>{plural(picked.size, 'device')}</b> selected.
+                {pageAll && total > rows.length && (
+                  <> <Link component="button" variant="body2" onClick={() => setAllMatching(true)} sx={{ verticalAlign: 'baseline' }}>
+                    Select all {total} matching devices
+                  </Link></>
+                )}
+              </>}
+        </Alert>
+      )}
       {error && <ErrorBox error={error} onRetry={reload} />}
       {loading && !data ? <Loading /> : (
         <Paper>
@@ -112,14 +201,22 @@ export default function Devices() {
             <Table size="small">
               <TableHead>
                 <TableRow>
-                  <TableCell>Device</TableCell><TableCell>App</TableCell><TableCell>Account</TableCell>
-                  <TableCell>First seen</TableCell><TableCell>Installed</TableCell><TableCell>Last seen</TableCell>
+                  <TableCell padding="checkbox">
+                    <Checkbox size="small" checked={allMatching || pageAll} indeterminate={!allMatching && !pageAll && pageSome}
+                      disabled={rows.length === 0} onChange={togglePage} inputProps={{ 'aria-label': 'Select the devices on this page' }} />
+                  </TableCell>
+                  <TableCell>Device</TableCell><TableCell>Installed version</TableCell><TableCell>Will update to</TableCell>
+                  <TableCell>Account</TableCell><TableCell>Installed</TableCell><TableCell>Last seen</TableCell>
                 </TableRow>
               </TableHead>
               <TableBody>
-                {data?.devices.length === 0 && <EmptyRow cols={6} text="No devices match." />}
-                {data?.devices.map((d) => (
-                  <TableRow key={d.id} hover>
+                {rows.length === 0 && <EmptyRow cols={7} text="No devices match." />}
+                {rows.map((d) => (
+                  <TableRow key={d.id} hover selected={allMatching || picked.has(d.id)}>
+                    <TableCell padding="checkbox">
+                      <Checkbox size="small" checked={allMatching || picked.has(d.id)} disabled={allMatching} onChange={() => toggle(d)}
+                        inputProps={{ 'aria-label': `Select ${d.device_name || d.device_id}` }} />
+                    </TableCell>
                     <TableCell>
                       <Stack direction="row" spacing={1} alignItems="center">
                         <Box sx={{ width: 8, height: 8, borderRadius: '50%', flexShrink: 0, bgcolor: d.online ? 'success.main' : 'grey.500' }} title={d.online ? 'online' : 'offline'} />
@@ -132,19 +229,23 @@ export default function Devices() {
                       </Stack>
                     </TableCell>
                     <TableCell>
-                      <Typography variant="body2">{d.app_version || '–'}</Typography>
+                      <Typography variant="body2" fontWeight={600}>{d.app_version || '–'}</Typography>
                       <Typography variant="caption" color="text.secondary">
                         {d.app_version_code ? `code ${d.app_version_code}` : ''}{d.update_platform ? ` · ${d.update_platform}` : ''}
                       </Typography>
+                    </TableCell>
+                    <TableCell sx={{ minWidth: 170 }}>
+                      <TargetCell d={d} onSet={writable ? () => setFor({ device_ids: [d.id] }, 1, [d]) : undefined} />
                     </TableCell>
                     <TableCell>
                       {d.user_id
                         ? <Link component={RouterLink} to={`/users/${d.user_id}`}>{d.email}</Link>
                         : <Typography variant="body2" color="text.secondary">guest</Typography>}
                     </TableCell>
-                    <TableCell sx={{ whiteSpace: 'nowrap' }}>{when(d.first_seen_at)}</TableCell>
                     <TableCell sx={{ whiteSpace: 'nowrap' }}>
-                      <Typography variant="body2">{d.installed_at ? when(d.installed_at) : '–'}</Typography>
+                      <Tooltip title={`First seen ${when(d.first_seen_at)}`}>
+                        <Typography variant="body2">{when(d.installed_at ?? d.first_seen_at)}</Typography>
+                      </Tooltip>
                       {(d.install_version || d.install_source) && (
                         <Typography variant="caption" color="text.secondary">{[d.install_version, d.install_source].filter(Boolean).join(' · ')}</Typography>
                       )}
@@ -157,10 +258,137 @@ export default function Devices() {
               </TableBody>
             </Table>
           </TableContainer>
-          <TablePagination component="div" count={data?.total ?? 0} page={page} rowsPerPage={50} rowsPerPageOptions={[50]} onPageChange={(_, p) => setPage(p)} />
+          <TablePagination component="div" count={total} page={page} rowsPerPage={50} rowsPerPageOptions={[50]} onPageChange={(_, p) => setPage(p)} />
         </Paper>
       )}
+      <TargetDialog value={setting} onClose={() => setSetting(null)} onDone={() => { clearPicks(); reload() }} />
       <MessageDialog open={messaging} onClose={() => setMessaging(false)} initial={filterTarget} />
     </>
+  )
+}
+
+const stateLook: Record<string, { label: string; color: 'default' | 'info' | 'warning' | 'success' | 'error' }> = {
+  offered: { label: 'offered', color: 'info' }, notified: { label: 'notice shown', color: 'info' },
+  opened: { label: 'opened', color: 'info' }, later: { label: 'put off', color: 'default' },
+  downloading: { label: 'downloading', color: 'warning' }, downloaded: { label: 'downloaded', color: 'warning' },
+  installing: { label: 'installing', color: 'warning' }, failed: { label: 'failed', color: 'error' },
+  installed: { label: 'installed', color: 'success' },
+}
+
+/** The version a device will update to, and how far it has got. */
+function TargetCell({ d, onSet }: { d: DeviceRow; onSet?: () => void }) {
+  if (!d.target_release_id) {
+    return onSet
+      ? <Button size="small" onClick={onSet} sx={{ ml: -1 }}>Set</Button>
+      : <Typography variant="body2" color="text.secondary">–</Typography>
+  }
+  const done = d.update_state === 'installed' || (d.app_version_code > 0 && d.app_version_code >= d.target_code)
+  const look = done
+    ? stateLook.installed
+    : d.target_status !== 'published'
+      ? { label: 'not offered', color: 'default' as const }
+      : stateLook[d.update_state] ?? { label: d.notified_at ? 'notice sent' : 'waiting', color: 'default' as const }
+  const why = done
+    ? 'The device runs this version or newer.'
+    : d.target_status !== 'published'
+      ? `This release is ${d.target_status}: the device is offered nothing until it is published again or another version is chosen.`
+      : d.update_state === 'failed' && d.update_error
+        ? `The last attempt failed: ${d.update_error}`
+        : `Set ${when(d.target_set_at)}${d.target_set_by ? ` by ${d.target_set_by}` : ''}. The app gets an update notice when it is open and is offered the update at its next check.`
+  return (
+    <Box>
+      <Stack direction="row" spacing={0.75} alignItems="center">
+        <Tooltip title={onSet ? 'Change the version' : ''}>
+          <Chip size="small" variant="outlined" label={d.target_version} onClick={onSet} />
+        </Tooltip>
+        <Tooltip title={why}>
+          <Chip size="small" color={look.color} label={d.update_state === 'downloading' && !done ? `${look.label} ${d.update_progress}%` : look.label} />
+        </Tooltip>
+      </Stack>
+      {d.update_state === 'downloading' && !done && <LinearProgress variant="determinate" value={d.update_progress} sx={{ mt: 0.5, maxWidth: 160 }} />}
+      {d.update_state_at && !done && (
+        <Typography variant="caption" color="text.secondary" component="div">{ago(d.update_state_at)}</Typography>
+      )}
+    </Box>
+  )
+}
+
+/** Chooses the version the selected devices update to, or clears it. */
+function TargetDialog({ value, onClose, onDone }: {
+  value: { selection: Selection; count: number; platforms: Set<string> | null } | null
+  onClose: () => void
+  onDone: () => void
+}) {
+  const toast = useToast()
+  const [releaseId, setReleaseId] = useState<number | ''>('')
+  const [busy, setBusy] = useState(false)
+  const open = value !== null
+  const { data, error } = useLoad(() => (open ? get<{ releases: Release[] }>('/releases') : Promise.resolve(null)), [open])
+  const choices = (data?.releases ?? [])
+    .filter((r) => r.status === 'published' && r.platform !== 'win-x64-setup' && (!value?.platforms || value.platforms.has(r.platform)))
+    .sort((a, b) => a.platform.localeCompare(b.platform) || b.version_code - a.version_code)
+  const platforms = value?.platforms ? [...value.platforms] : []
+  const noPlatform = platforms.includes('')
+
+  const save = async () => {
+    if (!value || releaseId === '') return
+    setBusy(true)
+    try {
+      const res = await post<TargetResult>('/devices/target', { ...value.selection, release_id: releaseId })
+      const r = choices.find((x) => x.id === releaseId)
+      if (releaseId === 0) {
+        toast(`No update for ${plural(res.set, 'device')} now`)
+      } else {
+        const left = [
+          res.up_to_date ? `${res.up_to_date} already on it or newer` : '',
+          res.other_platform ? `${res.other_platform} on another platform` : '',
+        ].filter(Boolean)
+        toast(`${platformNames[r?.platform ?? ''] ?? r?.platform} ${r?.version_name}: set for ${plural(res.set, 'device')}` +
+          (res.notified ? `, ${res.notified} notified` : '') + (left.length ? `. Left alone: ${left.join(', ')}.` : ''),
+          res.set ? 'success' : 'info')
+      }
+      onDone()
+      onClose()
+    } catch (e) {
+      toast(e instanceof ApiError || e instanceof Error ? e.message : String(e), 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Dialog open={open} onClose={onClose} fullWidth maxWidth="sm" TransitionProps={{ onExited: () => setReleaseId('') }}>
+      <DialogTitle>Will-update version for {plural(value?.count ?? 0, 'device')}</DialogTitle>
+      <DialogContent>
+        <Stack spacing={2} sx={{ mt: 1 }}>
+          {error && <ErrorBox error={error} />}
+          <TextField select label="Version" value={releaseId} onChange={(e) => setReleaseId(Number(e.target.value))}
+            helperText={choices.length === 0 && data ? 'No published release for these devices. Publish one on the App releases page.' : ' '}>
+            {choices.map((r) => (
+              <MenuItem key={r.id} value={r.id}>
+                {platformNames[r.platform] ?? r.platform} {r.version_name}{r.required ? ' · required' : ''}
+              </MenuItem>
+            ))}
+            <MenuItem value={0}><em>No update (clear the chosen version)</em></MenuItem>
+          </TextField>
+          <Typography variant="body2" color="text.secondary">
+            {releaseId === 0
+              ? 'These devices are offered no update, and update notices they haven\'t shown yet are withdrawn.'
+              : 'Each device on an older version is offered this version at its next update check and gets an update notice: an app that is open shows it within a minute and downloads it. Devices already on this version or newer, or on another platform, are left as they are.'}
+          </Typography>
+          {noPlatform && (
+            <Typography variant="body2" color="warning.main">
+              Some Macs haven't checked for updates yet, so their architecture (Apple silicon or Intel) isn't known; they are left as they are.
+            </Typography>
+          )}
+        </Stack>
+      </DialogContent>
+      <DialogActions>
+        <Button onClick={onClose}>Cancel</Button>
+        <Button variant="contained" disabled={busy || releaseId === ''} onClick={save}>
+          {releaseId === 0 ? 'Clear' : 'Set version'}
+        </Button>
+      </DialogActions>
+    </Dialog>
   )
 }

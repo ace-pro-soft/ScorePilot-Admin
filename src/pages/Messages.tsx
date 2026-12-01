@@ -28,21 +28,15 @@ export default function Messages() {
   const writable = can('content.write')
   const { run, busy } = useAction()
   const [page, setPage] = useState(0)
-  const [kind, setKind] = useState('')
   const [open, setOpen] = useState(false)
   const { data, error, loading, reload } = useLoad(
-    () => get<{ messages: Broadcast[]; total: number }>(`/messages?page=${page + 1}&per_page=25&kind=${kind}`), [page, kind])
+    () => get<{ messages: Broadcast[]; total: number }>(`/messages?page=${page + 1}&per_page=25&kind=message`), [page])
 
   return (
     <>
-      <PageHeader title="Messages" subtitle="Messages and update notifications sent to app installations"
+      <PageHeader title="Messages"
+        subtitle="Messages sent to app installations. Update notices go out when a version is set for devices on the Devices page."
         actions={writable && <Button variant="contained" onClick={() => setOpen(true)}>New message</Button>} />
-      <TextField select size="small" label="Show" value={kind} onChange={(e) => { setPage(0); setKind(e.target.value) }} sx={{ mb: 2, minWidth: 200 }}
-        SelectProps={{ displayEmpty: true }} InputLabelProps={{ shrink: true }}>
-        <MenuItem value="">Everything</MenuItem>
-        <MenuItem value="message">Messages</MenuItem>
-        <MenuItem value="update">Update notifications</MenuItem>
-      </TextField>
       {error && <ErrorBox error={error} onRetry={reload} />}
       {loading && !data ? <Loading /> : (
         <Paper>
