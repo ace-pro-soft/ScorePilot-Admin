@@ -1,14 +1,14 @@
 import { useEffect, useState } from 'react'
 import { Link as RouterLink } from 'react-router-dom'
 import {
-  Alert, Box, Button, Checkbox, Chip, Dialog, DialogActions, DialogContent, DialogTitle, Grid, InputAdornment, LinearProgress,
+  Alert, Box, Button, Checkbox, Chip, Dialog, DialogActions, DialogContent, DialogTitle, InputAdornment, LinearProgress,
   Link, MenuItem, Paper, Stack, Table, TableBody, TableCell, TableContainer, TableHead, TablePagination, TableRow, TextField,
   Tooltip, Typography,
 } from '@mui/material'
 import SearchIcon from '@mui/icons-material/Search'
 import { ApiError, get, post } from '../api'
 import { useAuth } from '../auth'
-import { EmptyRow, ErrorBox, Kpi, Loading, PageHeader, ago, useLoad, useToast, when } from '../components/common'
+import { EmptyRow, ErrorBox, Loading, PageHeader, ago, useLoad, useToast, when } from '../components/common'
 import { devicePlatforms, fromDateInput, type Target } from '../components/targeting'
 import { MessageDialog } from './Messages'
 
@@ -34,8 +34,8 @@ type TargetResult = { devices: number; set: number; notified: number; other_plat
 type Selection = { device_ids: number[] } | { all: true; filter: Record<string, string> }
 
 const statuses = [
-  { id: 'all', label: 'All devices' }, { id: 'online', label: 'Online now' }, { id: '24h', label: 'Active in 24 hours' },
-  { id: '7d', label: 'Active in 7 days' }, { id: '30d', label: 'Active in 30 days' },
+  { id: 'all', label: 'All devices' }, { id: 'online', label: 'Online now' }, { id: '24h', label: 'Active 24 h' },
+  { id: '7d', label: 'Active 7 days' }, { id: '30d', label: 'Active 30 days' },
 ]
 
 const platformNames: Record<string, string> = {
@@ -132,21 +132,31 @@ export default function Devices() {
         subtitle="Every app installation and the version it runs. Tick devices and choose the version they update to."
         actions={can('content.write') && <Button variant="outlined" onClick={() => setMessaging(true)}>Message these devices</Button>} />
       {s && (
-        <Grid container spacing={2} sx={{ mb: 2 }}>
-          <Grid item xs={6} md={2.4}><Kpi label="All devices" value={s.total} /></Grid>
-          <Grid item xs={6} md={2.4}><Kpi label="Online now" value={s.online} tone={s.online ? 'good' : undefined}
-            sub={`reported in the last ${Math.round((data?.online_window_seconds ?? 120) / 60)} minutes`} /></Grid>
-          <Grid item xs={6} md={2.4}><Kpi label="Active in 24 hours" value={s.active_24h} /></Grid>
-          <Grid item xs={6} md={2.4}><Kpi label="Active in 7 days" value={s.active_7d} /></Grid>
-          <Grid item xs={12} md={2.4}><Kpi label="Active in 30 days" value={s.active_30d} /></Grid>
-        </Grid>
+        <Stack direction="row" spacing={1} useFlexGap flexWrap="wrap" sx={{ mb: 2 }}>
+          {([
+            ['All devices', s.total, ''],
+            ['Online now', s.online, `Reported in the last ${Math.round((data?.online_window_seconds ?? 120) / 60)} minutes (the apps report every minute while open)`],
+            ['Active 24 h', s.active_24h, 'Reported in the last 24 hours'],
+            ['Active 7 days', s.active_7d, 'Reported in the last 7 days'],
+            ['Active 30 days', s.active_30d, 'Reported in the last 30 days'],
+          ] as [string, number, string][]).map(([label, n, tip]) => (
+            <Tooltip key={label} title={tip}>
+              <Paper variant="outlined" sx={{ px: 1.5, py: 0.75, display: 'flex', alignItems: 'baseline', gap: 1 }}>
+                <Typography variant="body2" color="text.secondary" sx={{ whiteSpace: 'nowrap' }}>{label}</Typography>
+                <Typography variant="h6" component="span" sx={{ lineHeight: 1.2, color: label === 'Online now' && n > 0 ? 'success.main' : 'text.primary' }}>
+                  {n}
+                </Typography>
+              </Paper>
+            </Tooltip>
+          ))}
+        </Stack>
       )}
-      <Paper variant="outlined" sx={{ p: 2, mb: 2 }}>
-        <Stack direction={{ xs: 'column', md: 'row' }} spacing={2} useFlexGap flexWrap="wrap">
-          <TextField select size="small" label="Status" value={status} onChange={(e) => onFilter(setStatus)(e.target.value)} sx={{ minWidth: 180 }}>
+      <Paper variant="outlined" sx={{ p: 1.5, mb: 2 }}>
+        <Stack direction="row" spacing={1.5} useFlexGap flexWrap="wrap" alignItems="center">
+          <TextField select size="small" label="Status" value={status} onChange={(e) => onFilter(setStatus)(e.target.value)} sx={{ width: 145 }}>
             {statuses.map((x) => <MenuItem key={x.id} value={x.id}>{x.label}</MenuItem>)}
           </TextField>
-          <TextField select size="small" label="Platform" value={platform} sx={{ minWidth: 150 }}
+          <TextField select size="small" label="Platform" value={platform} sx={{ width: 125 }}
             onChange={(e) => { onFilter(setPlatform)(e.target.value); setVersion('') }}
             SelectProps={{ displayEmpty: true }} InputLabelProps={{ shrink: true }}>
             <MenuItem value="">All</MenuItem>
@@ -156,19 +166,19 @@ export default function Devices() {
               </MenuItem>
             ))}
           </TextField>
-          <TextField select size="small" label="Installed version" value={version} onChange={(e) => onFilter(setVersion)(e.target.value)} sx={{ minWidth: 170 }}
+          <TextField select size="small" label="Installed version" value={version} onChange={(e) => onFilter(setVersion)(e.target.value)} sx={{ width: 140 }}
             SelectProps={{ displayEmpty: true }} InputLabelProps={{ shrink: true }}>
             <MenuItem value="">Any</MenuItem>
             {version && !data?.versions?.some((v) => v.version === version) && <MenuItem value={version}>{version}</MenuItem>}
             {(data?.versions ?? []).map((v) => <MenuItem key={v.version} value={v.version}>{v.version} ({v.devices})</MenuItem>)}
           </TextField>
-          <TextField size="small" placeholder="Device, device id or email" value={q} onChange={(e) => setQ(e.target.value)}
-            onKeyDown={(e) => { if (e.key === 'Enter') onFilter(setSearch)(q.trim()) }} sx={{ minWidth: 240 }}
-            InputProps={{ startAdornment: <InputAdornment position="start"><SearchIcon /></InputAdornment> }} />
-        </Stack>
-        <Stack direction={{ xs: 'column', md: 'row' }} spacing={2} useFlexGap flexWrap="wrap" sx={{ mt: 2 }}>
-          <TextField type="date" size="small" label="Installed on or after" value={instFrom} InputLabelProps={{ shrink: true }} onChange={(e) => onFilter(setInstFrom)(e.target.value)} />
-          <TextField type="date" size="small" label="Installed before" value={instTo} InputLabelProps={{ shrink: true }} onChange={(e) => onFilter(setInstTo)(e.target.value)} />
+          <TextField size="small" placeholder="Device, id or email" value={q} onChange={(e) => setQ(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter') onFilter(setSearch)(q.trim()) }} sx={{ flex: '1 1 160px', minWidth: 160 }}
+            InputProps={{ startAdornment: <InputAdornment position="start"><SearchIcon fontSize="small" /></InputAdornment> }} />
+          <TextField type="date" size="small" label="Installed on or after" value={instFrom} InputLabelProps={{ shrink: true }} sx={{ width: 152 }}
+            onChange={(e) => onFilter(setInstFrom)(e.target.value)} />
+          <TextField type="date" size="small" label="Installed before" value={instTo} InputLabelProps={{ shrink: true }} sx={{ width: 152 }}
+            onChange={(e) => onFilter(setInstTo)(e.target.value)} />
           {(instFrom || instTo) && (
             <Button size="small" onClick={() => { setPage(0); clearPicks(); setInstFrom(''); setInstTo('') }}>Clear dates</Button>
           )}
