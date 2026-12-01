@@ -6,7 +6,7 @@ import {
   Tooltip, Typography,
 } from '@mui/material'
 import SearchIcon from '@mui/icons-material/Search'
-import { ApiError, get, post } from '../api'
+import { ApiError, get, post, put } from '../api'
 import { useAuth } from '../auth'
 import { EmptyRow, ErrorBox, Loading, PageHeader, ago, useLoad, useToast, when } from '../components/common'
 import { devicePlatforms, fromDateInput, type Target } from '../components/targeting'
@@ -17,7 +17,11 @@ type DeviceRow = {
   app_version: string; app_version_code: number; device_name: string; os_name: string; os_version: string; last_ip: string
   install_source: string; install_version: string; installed_at: string | null; first_seen_at: string; last_seen_at: string
   online: boolean
-  /** The version chosen for the device to update to (0: none), and how far it has got. */
+  /**
+   * The version the device will update to and how far it has got. target_mode: 'device' (chosen for it), 'none' (set to no
+   * update), 'default' (the platform default, offered from target_due_at), '' (nothing chosen, no default).
+   */
+  target_mode: '' | 'device' | 'none' | 'default'; target_due_at: string | null
   target_release_id: number; target_version: string; target_code: number; target_platform: string; target_status: string
   target_set_at: string | null; target_set_by: string
   update_state: string; update_progress: number; update_error: string; update_state_at: string | null; notified_at: string | null
@@ -27,7 +31,10 @@ type Summary = {
   by_platform: { platform: string; online: number; total: number }[] | null
 }
 type VersionCount = { version: string; devices: number }
-type DevicesResponse = { devices: DeviceRow[]; total: number; summary: Summary; versions: VersionCount[]; online_window_seconds: number }
+type DefaultView = { platform: string; release_id: number; version_name: string; status: string; after_days: number; set_by: string; updated_at: string }
+type DevicesResponse = {
+  devices: DeviceRow[]; total: number; summary: Summary; versions: VersionCount[]; defaults: DefaultView[]; online_window_seconds: number
+}
 type Release = { id: number; platform: string; version_code: number; version_name: string; status: string; required: boolean }
 type TargetResult = { devices: number; set: number; notified: number; other_platform: number; up_to_date: number }
 /** Who a version is set for: the ticked devices, or every device the filters match. */
@@ -68,6 +75,7 @@ export default function Devices() {
   const [instTo, setInstTo] = useState('')
   const [page, setPage] = useState(0)
   const [messaging, setMessaging] = useState(false)
+  const [editingDefaults, setEditingDefaults] = useState(false)
   // Ticked devices (kept across pages), or every device the filters match.
   const [picked, setPicked] = useState<Map<number, DeviceRow>>(new Map())
   const [allMatching, setAllMatching] = useState(false)
@@ -151,6 +159,7 @@ export default function Devices() {
           ))}
         </Stack>
       )}
+      {data && <DefaultsBar defaults={data.defaults ?? []} writable={writable} onEdit={() => setEditingDefaults(true)} />}
       <Paper variant="outlined" sx={{ p: 1.5, mb: 2 }}>
         <Stack direction="row" spacing={1.5} useFlexGap flexWrap="wrap" alignItems="center">
           <TextField select size="small" label="Status" value={status} onChange={(e) => onFilter(setStatus)(e.target.value)} sx={{ width: 145 }}>
@@ -271,7 +280,8 @@ export default function Devices() {
           <TablePagination component="div" count={total} page={page} rowsPerPage={50} rowsPerPageOptions={[50]} onPageChange={(_, p) => setPage(p)} />
         </Paper>
       )}
-      <TargetDialog value={setting} onClose={() => setSetting(null)} onDone={() => { clearPicks(); reload() }} />
+      <TargetDialog value={setting} defaults={data?.defaults ?? []} onClose={() => setSetting(null)} onDone={() => { clearPicks(); reload() }} />
+      <DefaultsDialog open={editingDefaults} defaults={data?.defaults ?? []} onClose={() => setEditingDefaults(false)} onDone={reload} />
       <MessageDialog open={messaging} onClose={() => setMessaging(false)} initial={filterTarget} />
     </>
   )
@@ -285,31 +295,50 @@ const stateLook: Record<string, { label: string; color: 'default' | 'info' | 'wa
   installed: { label: 'installed', color: 'success' },
 }
 
-/** The version a device will update to, and how far it has got. */
+const day = (iso?: string | null) =>
+  iso ? new Date(iso).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }) : ''
+
+const afterInstall = (days: number) => (days === 0 ? 'right after install' : `${plural(days, 'day')} after install`)
+
+/** The version a device will update to, where that comes from, and how far it has got. */
 function TargetCell({ d, onSet }: { d: DeviceRow; onSet?: () => void }) {
+  if (d.target_mode === 'none') {
+    return (
+      <Tooltip title={`Set to get no update${d.target_set_by ? ` by ${d.target_set_by}` : ''}, whatever the default. ${onSet ? 'Click to change.' : ''}`}>
+        <Chip size="small" variant="outlined" label="No update" onClick={onSet} />
+      </Tooltip>
+    )
+  }
   if (!d.target_release_id) {
     return onSet
       ? <Button size="small" onClick={onSet} sx={{ ml: -1 }}>Set</Button>
       : <Typography variant="body2" color="text.secondary">–</Typography>
   }
+  const isDefault = d.target_mode === 'default'
   const done = d.update_state === 'installed' || (d.app_version_code > 0 && d.app_version_code >= d.target_code)
+  const notDue = isDefault && !done && !!d.target_due_at && new Date(d.target_due_at).getTime() > Date.now()
   const look = done
     ? stateLook.installed
     : d.target_status !== 'published'
       ? { label: 'not offered', color: 'default' as const }
-      : stateLook[d.update_state] ?? { label: d.notified_at ? 'notice sent' : 'waiting', color: 'default' as const }
+      : notDue
+        ? { label: `from ${day(d.target_due_at)}`, color: 'default' as const }
+        : stateLook[d.update_state] ?? { label: d.notified_at ? 'notice sent' : 'waiting', color: 'default' as const }
+  const source = isDefault
+    ? `The platform default${d.target_set_by ? ` (set by ${d.target_set_by})` : ''}: offered ${notDue ? `from ${when(d.target_due_at)}` : `since ${when(d.target_due_at)}`}.`
+    : `Chosen for this device ${when(d.target_set_at)}${d.target_set_by ? ` by ${d.target_set_by}` : ''}.`
   const why = done
     ? 'The device runs this version or newer.'
     : d.target_status !== 'published'
       ? `This release is ${d.target_status}: the device is offered nothing until it is published again or another version is chosen.`
       : d.update_state === 'failed' && d.update_error
         ? `The last attempt failed: ${d.update_error}`
-        : `Set ${when(d.target_set_at)}${d.target_set_by ? ` by ${d.target_set_by}` : ''}. The app gets an update notice when it is open and is offered the update at its next check.`
+        : `${source} The app gets an update notice when it is open and is offered the update at its next check.`
   return (
     <Box>
       <Stack direction="row" spacing={0.75} alignItems="center">
-        <Tooltip title={onSet ? 'Change the version' : ''}>
-          <Chip size="small" variant="outlined" label={d.target_version} onClick={onSet} />
+        <Tooltip title={`${source}${onSet ? ' Click to change.' : ''}`}>
+          <Chip size="small" variant="outlined" label={isDefault ? `${d.target_version} · default` : d.target_version} onClick={onSet} />
         </Tooltip>
         <Tooltip title={why}>
           <Chip size="small" color={look.color} label={d.update_state === 'downloading' && !done ? `${look.label} ${d.update_progress}%` : look.label} />
@@ -323,9 +352,14 @@ function TargetCell({ d, onSet }: { d: DeviceRow; onSet?: () => void }) {
   )
 }
 
-/** Chooses the version the selected devices update to, or clears it. */
-function TargetDialog({ value, onClose, onDone }: {
+/** The value of the version select for "follow the default" and "no update". */
+const USE_DEFAULT = 0
+const NO_UPDATE = -1
+
+/** Chooses the version the selected devices update to: a release, the platform default, or none. */
+function TargetDialog({ value, defaults, onClose, onDone }: {
   value: { selection: Selection; count: number; platforms: Set<string> | null } | null
+  defaults: DefaultView[]
   onClose: () => void
   onDone: () => void
 }) {
@@ -339,15 +373,22 @@ function TargetDialog({ value, onClose, onDone }: {
     .sort((a, b) => a.platform.localeCompare(b.platform) || b.version_code - a.version_code)
   const platforms = value?.platforms ? [...value.platforms] : []
   const noPlatform = platforms.includes('')
+  const relevantDefaults = defaults.filter((d) => !value?.platforms || value.platforms.has(d.platform))
+  const defaultText = relevantDefaults.length
+    ? relevantDefaults.map((d) => `${platformNames[d.platform] ?? d.platform} ${d.version_name}, ${afterInstall(d.after_days)}`).join('; ')
+    : 'none set: no update'
 
   const save = async () => {
     if (!value || releaseId === '') return
     setBusy(true)
     try {
-      const res = await post<TargetResult>('/devices/target', { ...value.selection, release_id: releaseId })
+      const body = releaseId === NO_UPDATE ? { no_update: true } : { release_id: releaseId }
+      const res = await post<TargetResult>('/devices/target', { ...value.selection, ...body })
       const r = choices.find((x) => x.id === releaseId)
-      if (releaseId === 0) {
-        toast(`No update for ${plural(res.set, 'device')} now`)
+      if (releaseId === NO_UPDATE) {
+        toast(`No update for ${plural(res.set, 'device')}`)
+      } else if (releaseId === USE_DEFAULT) {
+        toast(`${plural(res.set, 'device')} follow the default again`)
       } else {
         const left = [
           res.up_to_date ? `${res.up_to_date} already on it or newer` : '',
@@ -379,12 +420,15 @@ function TargetDialog({ value, onClose, onDone }: {
                 {platformNames[r.platform] ?? r.platform} {r.version_name}{r.required ? ' · required' : ''}
               </MenuItem>
             ))}
-            <MenuItem value={0}><em>No update (clear the chosen version)</em></MenuItem>
+            <MenuItem value={USE_DEFAULT}><em>Use the default ({defaultText})</em></MenuItem>
+            <MenuItem value={NO_UPDATE}><em>No update</em></MenuItem>
           </TextField>
           <Typography variant="body2" color="text.secondary">
-            {releaseId === 0
-              ? 'These devices are offered no update, and update notices they haven\'t shown yet are withdrawn.'
-              : 'Each device on an older version is offered this version at its next update check and gets an update notice: an app that is open shows it within a minute and downloads it. Devices already on this version or newer, or on another platform, are left as they are.'}
+            {releaseId === NO_UPDATE
+              ? 'These devices are offered no update, whatever the default, and update notices they haven\'t shown yet are withdrawn.'
+              : releaseId === USE_DEFAULT
+                ? 'These devices lose their own version and follow their platform\'s default again.'
+                : 'Each device on an older version is offered this version at its next update check and gets an update notice: an app that is open shows it within a minute and downloads it. This overrides the default. Devices already on this version or newer, or on another platform, are left as they are.'}
           </Typography>
           {noPlatform && (
             <Typography variant="body2" color="warning.main">
@@ -396,8 +440,106 @@ function TargetDialog({ value, onClose, onDone }: {
       <DialogActions>
         <Button onClick={onClose}>Cancel</Button>
         <Button variant="contained" disabled={busy || releaseId === ''} onClick={save}>
-          {releaseId === 0 ? 'Clear' : 'Set version'}
+          {releaseId === NO_UPDATE ? 'Set no update' : releaseId === USE_DEFAULT ? 'Use the default' : 'Set version'}
         </Button>
+      </DialogActions>
+    </Dialog>
+  )
+}
+
+/** The release platforms installed apps update from, in display order. */
+const updatePlatforms = ['win-x64', 'android', 'osx-arm64', 'osx-x64', 'linux-x64']
+
+/** One line: each platform's default update, with a button to change them. */
+function DefaultsBar({ defaults, writable, onEdit }: { defaults: DefaultView[]; writable: boolean; onEdit: () => void }) {
+  return (
+    <Paper variant="outlined" sx={{ px: 1.5, py: 1, mb: 2, display: 'flex', alignItems: 'center', gap: 1.5, flexWrap: 'wrap' }}>
+      <Tooltip title="Devices with no version of their own, new ones included, are offered this version the given number of days after they were installed, with one update notice. A version set for a device on this page overrides it.">
+        <Typography variant="body2" fontWeight={600}>Default update</Typography>
+      </Tooltip>
+      {defaults.length === 0
+        ? <Typography variant="body2" color="text.secondary">None: devices without their own version get no update.</Typography>
+        : defaults.map((d) => (
+          <Chip key={d.platform} size="small" variant="outlined"
+            label={`${platformNames[d.platform] ?? d.platform} ${d.version_name}, ${afterInstall(d.after_days)}`} />
+        ))}
+      {writable && <Button size="small" onClick={onEdit} sx={{ ml: 'auto' }}>Change</Button>}
+    </Paper>
+  )
+}
+
+/** Sets each platform's default update: a published version and the days to wait after the install. */
+function DefaultsDialog({ open, defaults, onClose, onDone }: {
+  open: boolean; defaults: DefaultView[]; onClose: () => void; onDone: () => void
+}) {
+  const toast = useToast()
+  const [busy, setBusy] = useState(false)
+  const [edits, setEdits] = useState<Record<string, { release_id: number; after_days: number }>>({})
+  const [loaded, setLoaded] = useState(false)
+  const { data, error } = useLoad(() => (open ? get<{ releases: Release[] }>('/releases') : Promise.resolve(null)), [open])
+  if (open && !loaded) {
+    setLoaded(true)
+    setEdits(Object.fromEntries(defaults.map((d) => [d.platform, { release_id: d.release_id, after_days: d.after_days }])))
+  }
+  const published = (data?.releases ?? []).filter((r) => r.status === 'published')
+  const platforms = updatePlatforms.filter((p) => published.some((r) => r.platform === p) || edits[p])
+  const current = (p: string) => edits[p] ?? { release_id: 0, after_days: 0 }
+  const changed = platforms.filter((p) => {
+    const was = defaults.find((d) => d.platform === p)
+    const now = current(p)
+    return (was?.release_id ?? 0) !== now.release_id || (now.release_id !== 0 && (was?.after_days ?? 0) !== now.after_days)
+  })
+
+  const save = async () => {
+    setBusy(true)
+    try {
+      for (const p of changed) {
+        const e = current(p)
+        await put('/update-defaults', { platform: p, release_id: e.release_id, after_days: e.after_days })
+      }
+      toast(changed.length ? 'Default update saved' : 'Nothing changed')
+      onDone()
+      onClose()
+    } catch (e) {
+      toast(e instanceof ApiError || e instanceof Error ? e.message : String(e), 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Dialog open={open} onClose={onClose} fullWidth maxWidth="sm" TransitionProps={{ onExited: () => setLoaded(false) }}>
+      <DialogTitle>Default update</DialogTitle>
+      <DialogContent>
+        <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+          Every device of the platform with no version of its own, new installs included, is offered this version the given
+          number of days after it was installed, and gets one update notice then. A version (or "No update") set for a device
+          overrides it.
+        </Typography>
+        {error && <ErrorBox error={error} />}
+        {data && platforms.length === 0 && <Typography variant="body2">Publish a release first.</Typography>}
+        <Stack spacing={2}>
+          {platforms.map((p) => {
+            const options = published.filter((r) => r.platform === p).sort((a, b) => b.version_code - a.version_code)
+            const e = current(p)
+            return (
+              <Stack key={p} direction={{ xs: 'column', sm: 'row' }} spacing={1.5} alignItems={{ sm: 'center' }}>
+                <TextField select size="small" label={platformNames[p] ?? p} value={e.release_id} sx={{ flex: 1 }}
+                  onChange={(ev) => setEdits({ ...edits, [p]: { ...e, release_id: Number(ev.target.value) } })}>
+                  <MenuItem value={0}><em>No default (no update)</em></MenuItem>
+                  {options.map((r) => <MenuItem key={r.id} value={r.id}>{r.version_name}</MenuItem>)}
+                </TextField>
+                <TextField size="small" type="number" label="Days after install" value={e.after_days} disabled={e.release_id === 0}
+                  sx={{ width: 170 }} inputProps={{ min: 0, max: 365 }}
+                  onChange={(ev) => setEdits({ ...edits, [p]: { ...e, after_days: Math.max(0, Math.min(365, Math.floor(Number(ev.target.value) || 0))) } })} />
+              </Stack>
+            )
+          })}
+        </Stack>
+      </DialogContent>
+      <DialogActions>
+        <Button onClick={onClose}>Cancel</Button>
+        <Button variant="contained" disabled={busy || changed.length === 0} onClick={save}>Save</Button>
       </DialogActions>
     </Dialog>
   )

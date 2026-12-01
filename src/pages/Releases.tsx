@@ -39,7 +39,9 @@ type VersionCount = { version: string; devices: number }
 type ReleasesResponse = {
   releases: Release[]; versions: Record<string, VersionCount[]>; package: string; cert_pinned: boolean
   /** Per release id: devices set to update to it on the Devices page, and of those, not on it yet. */
-  targets?: Record<string, { chosen: number; waiting: number }>
+  targets?: Record<string, { chosen: number; waiting: number; default: number }>
+  /** Each platform's default update for devices with no version of their own (set on the Devices page). */
+  defaults?: { platform: string; release_id: number; after_days: number }[]
   /** The release the website hands out, by website platform (android, win-x64-setup, win-x64, ...). */
   website?: Record<string, number>
   /** Per release platform, what the website would hand out with none chosen by hand (the newest even version). */
@@ -128,7 +130,7 @@ export default function Releases() {
               <TableCell>Status</TableCell>
               <TableCell align="right">Size</TableCell>
               <TableCell align="right"><Tooltip title="Devices that last reported this version"><span>On it now</span></Tooltip></TableCell>
-              <TableCell align="right"><Tooltip title="Devices set to update to this version on the Devices page that don't run it yet"><span>Will update</span></Tooltip></TableCell>
+              <TableCell align="right"><Tooltip title="Devices that will update to this version and don't run it yet: set to it on the Devices page, or following it as the default"><span>Will update</span></Tooltip></TableCell>
               <TableCell align="right">Actions</TableCell>
             </TableRow>
           </TableHead>
@@ -136,6 +138,7 @@ export default function Releases() {
             {releases.length === 0 && <EmptyRow cols={7} text="No releases yet." />}
             {releases.map((r) => {
               const target = data?.targets?.[String(r.id)]
+              const asDefault = data?.defaults?.find((d) => d.release_id === r.id)
               return (
                 <TableRow key={r.id} hover>
                   <TableCell sx={{ whiteSpace: 'nowrap' }}>{platformName(r.platform)}</TableCell>
@@ -147,6 +150,11 @@ export default function Releases() {
                       {websiteIds.has(r.id) && (
                         <Tooltip title={r.website_chosen ? 'The website hands this out: chosen by hand' : 'The website hands this out: the newest published version that ends in an even number'}>
                           <Chip size="small" color="success" label="website" />
+                        </Tooltip>
+                      )}
+                      {asDefault && (
+                        <Tooltip title={`Default update: devices with no version of their own get it ${asDefault.after_days ? `${asDefault.after_days} days after install` : 'right after install'} (set on the Devices page)`}>
+                          <Chip size="small" color="info" variant="outlined" label="default" />
                         </Tooltip>
                       )}
                       {!isInstaller(r.platform) && !isEven(r.version_name) && (
@@ -185,8 +193,11 @@ export default function Releases() {
                   <TableCell align="right">{isInstaller(r.platform) ? '–' : onVersion(r)}</TableCell>
                   <TableCell align="right">
                     {isInstaller(r.platform) ? '–' : (
-                      <Tooltip title={target?.chosen ? `${target.chosen} set to it, ${target.chosen - target.waiting} already on it` : ''}>
-                        <span>{target?.waiting ?? 0}</span>
+                      <Tooltip title={[
+                        target?.chosen ? `${target.waiting} set to it on the Devices page (${target.chosen - target.waiting} of those already on it)` : '',
+                        target?.default ? `${target.default} with no version of their own, as the default (once due)` : '',
+                      ].filter(Boolean).join('; ')}>
+                        <span>{(target?.waiting ?? 0) + (target?.default ?? 0)}</span>
                       </Tooltip>
                     )}
                   </TableCell>
