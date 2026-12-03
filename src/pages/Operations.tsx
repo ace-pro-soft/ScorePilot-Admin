@@ -5,7 +5,7 @@ import {
 import PlayIcon from '@mui/icons-material/PlayArrow'
 import { get, post } from '../api'
 import { useAuth } from '../auth'
-import { ErrorBox, Loading, Mono, PageHeader, ago, short, useAction, useLoad } from '../components/common'
+import { ErrorBox, Loading, Mono, PageHeader, ago, useAction, useLoad } from '../components/common'
 
 type SyncInfo = {
   jobs: Record<string, { last_ok: string; last_error?: string; last_run_ms: number }>
@@ -13,7 +13,7 @@ type SyncInfo = {
   cache: Record<string, number>
   cache_keys: number
   fixtures: number
-  watchers: { chain: string; address: string; dev_placeholder?: boolean; active: boolean; last_scan?: string; last_ok?: string; last_error?: string; transfers_seen: number }[]
+  watchers: { chain: string; addresses: number; watching: number; dev_placeholder?: boolean; active: boolean; last_scan?: string; last_ok?: string; last_error?: string; transfers_seen: number }[]
 }
 
 export default function Operations() {
@@ -85,12 +85,12 @@ export default function Operations() {
             <CardContent>
               <Typography variant="h6" gutterBottom>Chain watchers</Typography>
               <Table size="small">
-                <TableHead><TableRow><TableCell>Chain</TableCell><TableCell>Address</TableCell><TableCell>State</TableCell><TableCell>Last scan</TableCell><TableCell>Last success</TableCell><TableCell align="right">Transfers seen</TableCell></TableRow></TableHead>
+                <TableHead><TableRow><TableCell>Chain</TableCell><TableCell>Addresses</TableCell><TableCell>State</TableCell><TableCell>Last scan</TableCell><TableCell>Last success</TableCell><TableCell align="right">Transfers seen</TableCell></TableRow></TableHead>
                 <TableBody>
                   {d.watchers.map((w) => (
                     <TableRow key={w.chain}>
                       <TableCell>{w.chain}</TableCell>
-                      <TableCell><Mono>{short(w.address, 10)}</Mono>{w.dev_placeholder && <Chip size="small" label="dev placeholder" sx={{ ml: 1 }} />}</TableCell>
+                      <TableCell>{w.addresses} in the pool{w.watching > 0 && `, ${w.watching} watched`}{w.dev_placeholder && <Chip size="small" label="dev placeholder" sx={{ ml: 1 }} />}</TableCell>
                       <TableCell>{w.last_error ? <Typography variant="caption" color="error">{w.last_error.slice(0, 80)}</Typography> : <Chip size="small" label={w.active ? 'scanning' : 'idle'} color={w.active ? 'success' : 'default'} />}</TableCell>
                       <TableCell>{ago(w.last_scan)}</TableCell>
                       <TableCell>{ago(w.last_ok)}</TableCell>
